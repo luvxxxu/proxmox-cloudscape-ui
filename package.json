@@ -1,6 +1,6 @@
 {
   "name": "cloudscape-proxmox-ui",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "private": true,
   "scripts": {
     "dev": "node server/custom-server.js",
@@ -17,19 +17,18 @@
     "test:smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {
-    "@cloudscape-design/board-components": "^3.0.226",
     "@cloudscape-design/collection-hooks": "^1.0.107",
     "@cloudscape-design/components": "^3.0.1365",
     "@cloudscape-design/design-tokens": "^3.0.111",
     "@cloudscape-design/global-styles": "^1.0.68",
-    "@next/env": "16.3.4",
+    "@next/env": "16.4.6",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
-    "next": "16.3.4",
+    "next": "16.4.6",
     "novnc": "github:novnc/noVNC#8e1ebdf",
     "react": "19.2.4",
     "react-dom": "19.2.4",
-    "ws": "^8.21.3"
+    "ws": "^8.23.3"
   },
   "devDependencies": {
     "@playwright/test": "^1",
@@ -41,10 +40,10 @@
     "@types/ws": "^8.18.1",
     "babel-plugin-react-compiler": "1.0.0",
     "eslint": "^9.39.5",
-    "eslint-config-next": "16.3.4",
+    "eslint-config-next": "16.4.6",
     "jsdom": "^29.1.1",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   },
   "ignoreScripts": [
     "sharp",
