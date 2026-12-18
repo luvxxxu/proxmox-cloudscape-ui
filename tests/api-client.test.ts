@@ -100,6 +100,16 @@ describe("apiFetch", () => {
     vi.useRealTimers();
   });
 
+  it("does not retry errors that repeat or that already waited out a timeout", async () => {
+    for (const status of [500, 504, 595, 596]) {
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValueOnce(new Response("error", { status }));
+      const res = await apiFetch("/api/test");
+      expect(res.status).toBe(status);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("does not retry on 4xx errors (except 401/429)", async () => {
     mockFetch.mockResolvedValueOnce(new Response("not found", { status: 404 }));
 

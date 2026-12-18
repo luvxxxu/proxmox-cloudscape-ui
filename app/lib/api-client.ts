@@ -6,6 +6,11 @@ interface FetchWithRetryOptions extends RequestInit {
   retryOn5xx?: boolean;
 }
 
+// Only quick, transient failures are retried. Proxmox uses 500 for errors that repeat on every
+// attempt and 595/596 for a node it can't reach; 504 means the full timeout already passed.
+// Retrying those only delays the error and adds load to the Proxmox API.
+const RETRYABLE_STATUSES = new Set([429, 502, 503]);
+
 let sessionExpiredHandler: (() => void) | null = null;
 
 export function onSessionExpired(handler: () => void) {
@@ -32,7 +37,7 @@ export async function apiFetch(url: string, options: FetchWithRetryOptions = {})
     try {
       const response = await fetch(url, { ...fetchOptions, cache: 'no-store' });
       if (response.status === 401) { sessionExpiredHandler?.(); return response; }
-      if (attempt >= retries || !retryOn5xx || !(response.status >= 500 || response.status === 429)) return response;
+      if (attempt >= retries || !retryOn5xx || !RETRYABLE_STATUSES.has(response.status)) return response;
       const retryAfter = response.headers.get('retry-after');
       const seconds = retryAfter ? Number(retryAfter) : NaN;
       const delay = Number.isFinite(seconds) ? Math.min(60000, Math.max(0, seconds * 1000)) : baseDelay * 2 ** attempt + Math.random() * 250;
