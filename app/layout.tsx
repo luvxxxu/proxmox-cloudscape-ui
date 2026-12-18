@@ -7,8 +7,9 @@ import AppShell from "./components/app-shell";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "Proxmox Dashboard",
-  description: "Proxmox VE management dashboard",
+  title: "Proxmox VE",
+  description: "Proxmox VE management console",
+  icons: { icon: "/logo.svg" },
 };
 
 export default function RootLayout({

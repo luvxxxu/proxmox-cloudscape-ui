@@ -22,12 +22,12 @@ it("uses pasted peer details and the joining node's own link address in cluster 
   const dialog = screen.getByRole("dialog");
   const fingerprint = Array.from({ length: 32 }, () => "AB").join(":");
   const encoded = btoa(JSON.stringify({ ipAddress: "192.0.2.1", fingerprint, totem: { interface: { 0: { linknumber: 0 } } } }));
-  fireEvent.change(within(dialog).getByLabelText("nodes.clusterJoinLink"), { target: { value: encoded } });
+  fireEvent.change(within(dialog).getByLabelText("nodes.clusterJoinLink", { selector: "textarea" }), { target: { value: encoded } });
   expect(within(dialog).getByLabelText("nodes.peerHostname")).toHaveValue("192.0.2.1");
   expect(within(dialog).getByLabelText("nodes.joinFingerprint")).toHaveValue(fingerprint);
   fireEvent.change(within(dialog).getByLabelText("nodes.localClusterLink"), { target: { value: "192.0.2.2" } });
   fireEvent.change(within(dialog).getByLabelText("nodes.joinPassword"), { target: { value: " peer password " } });
-  fireEvent.click(within(dialog).getByRole("button", { name: "common.save" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "nodes.join.submit" }));
   await waitFor(() => expect(requests.mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
   const [url, init] = requests.mock.calls.find(([, options]) => options?.method === "POST")!;
   expect(url).toBe("/api/proxmox/cluster/config/join");

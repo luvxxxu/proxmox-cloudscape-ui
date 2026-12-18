@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" role="img" aria-label="Proxmox VE">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FF9A3C"/>
+      <stop offset="1" stop-color="#E57000"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="7" fill="url(#g)"/>
+  <path d="M16 6.5 24.5 11.25v9.5L16 25.5 7.5 20.75v-9.5L16 6.5Z" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M7.5 11.25 16 16l8.5-4.75M16 16v9.5" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
+</svg>

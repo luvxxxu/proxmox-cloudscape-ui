@@ -12,8 +12,8 @@ beforeEach(() => { vi.stubGlobal("localStorage", storage); });
 afterEach(() => { saved.clear(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 describe('persisted settings', () => {
   it('accepts only documented values and recovers from corrupted storage', () => {
-    expect(parseSettings('{')).toMatchObject({ theme: 'dark', refreshInterval: 30 });
-    expect(parseSettings(JSON.stringify({ theme: 'evil', language: 'fr', refreshInterval: -1, pageSize: 1e9, confirmPowerActions: 'false' }))).toMatchObject({ theme: 'dark', language: 'en', refreshInterval: 30, pageSize: 20, confirmPowerActions: true });
+    expect(parseSettings('{')).toMatchObject({ theme: 'light', refreshInterval: 30 });
+    expect(parseSettings(JSON.stringify({ theme: 'evil', language: 'fr', refreshInterval: -1, pageSize: 1e9, confirmPowerActions: 'false' }))).toMatchObject({ theme: 'light', language: 'en', refreshInterval: 30, pageSize: 20, confirmPowerActions: true });
     expect(parseSettings(JSON.stringify({ language: 'ko', refreshInterval: 0, confirmPowerActions: false }))).toMatchObject({ language: 'ko', refreshInterval: 0, confirmPowerActions: false });
   });
   it('keeps updates active in memory when browser storage is full', () => {

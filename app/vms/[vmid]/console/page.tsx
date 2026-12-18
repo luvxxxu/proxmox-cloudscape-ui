@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
@@ -9,9 +9,11 @@ import Container from "@cloudscape-design/components/container";
 import Header from "@cloudscape-design/components/header";
 import SegmentedControl from "@cloudscape-design/components/segmented-control";
 import SpaceBetween from "@cloudscape-design/components/space-between";
-import Spinner from "@cloudscape-design/components/spinner";
-import StatusIndicator from "@cloudscape-design/components/status-indicator";
+import StatusIndicator, { type StatusIndicatorProps } from "@cloudscape-design/components/status-indicator";
 import ConsoleViewer from "@/app/components/console-viewer";
+import { formatMessage } from "@/app/components/collection-states";
+import { useNotifications } from "@/app/components/notifications";
+import { InfoLink, usePageBreadcrumbs, usePageHelp } from "@/app/components/page-meta";
 import {
   hasQemuSerialInterface,
   type ConsoleMode,
@@ -19,6 +21,7 @@ import {
 } from "@/app/lib/console-session";
 import { useTranslation } from "@/app/lib/use-translation";
 import { apiFetch } from "@/app/lib/api-client";
+import { requestResource } from "@/app/lib/resource-request";
 import { buildWsRelayUrl } from "@/app/lib/ws-relay-url";
 
 interface ClusterVmResource {
@@ -31,6 +34,14 @@ interface ClusterVmResource {
 
 type ConnectionStatus = "idle" | "connecting" | "connected" | "disconnected" | "error";
 
+const STATUS_TYPES: Record<ConnectionStatus, StatusIndicatorProps.Type> = {
+  idle: "pending",
+  connecting: "in-progress",
+  connected: "success",
+  disconnected: "stopped",
+  error: "error",
+};
+
 async function fetchJson<T>(path: string, signal: AbortSignal): Promise<T> {
   const res = await apiFetch(path, { signal });
   if (!res.ok) throw new Error(`Request failed: ${res.status}`);
@@ -40,32 +51,44 @@ async function fetchJson<T>(path: string, signal: AbortSignal): Promise<T> {
 
 export default function VmConsolePage() {
   const { t } = useTranslation();
+  const { addSuccess, addError } = useNotifications();
+  // Read the latest translations inside the connection effect without reconnecting when the language changes.
   const translation = useRef(t);
   useEffect(() => { translation.current = t; }, [t]);
   const params = useParams<{ vmid: string }>();
-  const router = useRouter();
-  const [vmName, setVmName] = useState<string | null>(null);
+  const [target, setTarget] = useState<{ node: string; name: string | null } | null>(null);
   const [status, setStatus] = useState<ConnectionStatus>("idle");
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [mode, setMode] = useState<ConsoleMode>("novnc");
   const [session, setSession] = useState<ConsoleSession | null>(null);
   const [xtermAvailable, setXtermAvailable] = useState<boolean | null>(null);
+  const [sendingKeys, setSendingKeys] = useState(false);
 
   const vmid = useMemo(() => Number(params.vmid), [params.vmid]);
+  const validVmid = Number.isSafeInteger(vmid) && vmid >= 100 && vmid <= 999999999;
+  const name = target?.name || String(params.vmid);
+
+  usePageHelp("vmDetail.console");
+  usePageBreadcrumbs(target ? [
+    { text: "Proxmox VE", href: "/" },
+    { text: t("nav.virtualMachines"), href: "/vms" },
+    { text: name, href: `/vms/${vmid}` },
+    { text: t("vmDetail.console.breadcrumb"), href: `/vms/${vmid}/console` },
+  ] : null);
 
   const handleConnect = useCallback(() => setStatus("connected"), []);
   const handleDisconnect = useCallback((clean: boolean, reason?: string) => {
     if (clean) {
       setStatus("disconnected");
     } else {
-      setError(reason ?? t("console.connectionLost"));
+      setError(reason ?? translation.current("vmDetail.console.connectionLost"));
       setStatus("error");
     }
-  }, [t]);
+  }, []);
 
   useEffect(() => {
-    if (!Number.isSafeInteger(vmid) || vmid < 100 || vmid > 999999999) return;
+    if (!validVmid) return;
 
     let cancelled = false;
     const controller = new AbortController();
@@ -85,11 +108,10 @@ export default function VmConsolePage() {
         const resource = (resources ?? []).find(
           (r) => r.type === "qemu" && r.vmid === vmid && r.node,
         );
-        if (!resource?.node) throw new Error(`VM ${vmid} not found`);
-        if (resource.status !== "running") throw new Error(`VM ${vmid} is not running`);
-
+        if (!resource?.node) throw new Error(formatMessage(translation.current("vmDetail.console.notFound"), { vmid }));
         if (cancelled) return;
-        setVmName(resource.name ?? null);
+        setTarget({ node: resource.node, name: resource.name ?? null });
+        if (resource.status !== "running") throw new Error(formatMessage(translation.current("vmDetail.console.notRunning"), { vmid }));
 
         let serialAvailable: boolean | null = null;
         try {
@@ -124,7 +146,7 @@ export default function VmConsolePage() {
           return;
         }
         if (!consoleRes.ok || consoleData.error) {
-          throw new Error(consoleData.error ?? translation.current("console.failedToConnect"));
+          throw new Error(consoleData.error ?? translation.current("vmDetail.console.failedToConnect"));
         }
 
         if (cancelled) return;
@@ -147,40 +169,57 @@ export default function VmConsolePage() {
         });
       } catch (err) {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : translation.current("console.failedToConnect"));
+        setError(err instanceof Error ? err.message : translation.current("vmDetail.console.failedToConnect"));
         setStatus("error");
       }
     };
 
     void connect();
     return () => { cancelled = true; controller.abort(); };
-  }, [vmid, mode, attempt]);
+  }, [validVmid, vmid, mode, attempt]);
 
-  const title = vmName ? `${vmName} (${vmid})` : `${t("dashboard.virtualMachines")} ${vmid}`;
+  const sendCtrlAltDelete = async () => {
+    if (!target) return;
+    try {
+      setSendingKeys(true);
+      await requestResource(`/api/proxmox/nodes/${encodeURIComponent(target.node)}/qemu/${vmid}/sendkey`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: new URLSearchParams({ key: "ctrl-alt-delete" }).toString(),
+      });
+      addSuccess(formatMessage(t("vmDetail.console.keysSent"), { name }));
+    } catch (sendError) {
+      addError(formatMessage(t("vmDetail.console.keysFailed"), { error: sendError instanceof Error ? sendError.message : t("common.error") }));
+    } finally {
+      setSendingKeys(false);
+    }
+  };
 
-  const statusType = status === "connected"
-    ? ("success" as const)
-    : status === "connecting"
-      ? ("in-progress" as const)
-      : status === "error"
-        ? ("error" as const)
-        : ("stopped" as const);
-
-  const statusLabel = status === "connected"
-    ? t("console.connected")
-    : status === "connecting"
-      ? t("console.connecting")
-      : status === "error"
-        ? t("common.error")
-        : t("console.disconnected");
+  const statusLabel = {
+    idle: t("vmDetail.console.idle"),
+    connecting: t("vmDetail.console.connecting"),
+    connected: t("vmDetail.console.connected"),
+    disconnected: t("vmDetail.console.disconnected"),
+    error: t("vmDetail.console.notConnected"),
+  }[status];
 
   return (
-    <SpaceBetween size="m">
-      {(error || !Number.isSafeInteger(vmid) || vmid < 100 || vmid > 999999999) && <Alert type="error" header={t("console.consoleError")}>{error || t("vms.vmIdInvalid")}</Alert>}
+    <SpaceBetween size="l">
       <Header
         variant="h1"
+        info={<InfoLink helpId="vmDetail.console" />}
+        description={
+          <>
+            {target ? formatMessage(t("vmDetail.headerDescription"), { vmid, node: target.node }) : formatMessage(t("vmDetail.console.vmLabel"), { vmid: params.vmid })}
+            {validVmid && (
+              <Box variant="span" margin={{ left: "m" }}>
+                <StatusIndicator type={STATUS_TYPES[status]}>{statusLabel}</StatusIndicator>
+              </Box>
+            )}
+          </>
+        }
         actions={
-          <SpaceBetween size="xs" direction="horizontal">
+          <SpaceBetween size="xs" direction="horizontal" alignItems="center">
             <SegmentedControl
               selectedId={mode}
               onChange={({ detail }) => setMode(detail.selectedId as ConsoleMode)}
@@ -190,31 +229,55 @@ export default function VmConsolePage() {
                   id: "xterm",
                   text: "xterm.js",
                   disabled: xtermAvailable === false,
-                  disabledReason: t("console.serialInterfaceRequired"),
+                  disabledReason: t("vmDetail.console.serialRequired"),
                 },
               ]}
-              label={t("console.viewer")}
+              label={t("vmDetail.console.viewer")}
             />
-            <StatusIndicator type={statusType}>{statusLabel}</StatusIndicator>
-            <Button disabled={status === "connecting"} onClick={() => setAttempt((n) => n + 1)}>{t("console.reconnect")}</Button>
-            <Button onClick={() => router.push(`/vms/${vmid}`)}>{t("console.backToVm")}</Button>
+            <Button
+              disabled={status !== "connected" || !target}
+              disabledReason={t("vmDetail.console.keysDisabledReason")}
+              loading={sendingKeys}
+              onClick={() => void sendCtrlAltDelete()}
+            >
+              {t("vmDetail.console.sendCtrlAltDel")}
+            </Button>
+            <Button iconName="refresh" disabled={!validVmid || status === "connecting"} onClick={() => setAttempt((n) => n + 1)}>
+              {t("vmDetail.console.reconnect")}
+            </Button>
           </SpaceBetween>
         }
       >
-        {title} — {t("console.console")}
+        {formatMessage(t("vmDetail.console.title"), { name })}
       </Header>
-      <Container>
-        {status === "connecting" && !session && (
-          <Box textAlign="center" padding="l"><Spinner size="large" /></Box>
-        )}
-        {session?.mode === mode && (
-          <ConsoleViewer
-            session={session}
-            onConnect={handleConnect}
-            onDisconnect={handleDisconnect}
-          />
-        )}
-      </Container>
+      {!validVmid && (
+        <Alert type="error" header={t("vms.invalidVmid")}>{t("vmDetail.invalidVmidDescription")}</Alert>
+      )}
+      {validVmid && error && (
+        <Alert
+          type="error"
+          header={t("vmDetail.console.errorTitle")}
+          action={<Button onClick={() => setAttempt((n) => n + 1)}>{t("vmDetail.console.reconnect")}</Button>}
+        >
+          {error}
+        </Alert>
+      )}
+      {validVmid && (session || status === "connecting") && (
+        <Container disableContentPaddings>
+          {status === "connecting" && !session && (
+            <Box textAlign="center" padding="xxl">
+              <StatusIndicator type="loading">{t("vmDetail.console.connecting")}</StatusIndicator>
+            </Box>
+          )}
+          {session?.mode === mode && (
+            <ConsoleViewer
+              session={session}
+              onConnect={handleConnect}
+              onDisconnect={handleDisconnect}
+            />
+          )}
+        </Container>
+      )}
     </SpaceBetween>
   );
 }

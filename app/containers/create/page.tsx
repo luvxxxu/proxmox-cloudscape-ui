@@ -1,655 +1,370 @@
 "use client";
 
-import { requestResource } from "@/app/lib/resource-request";
-import { isStorageActive, isValidVmid, isIntegerInRange } from "@/app/lib/resource-api";
-
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
-import Checkbox from "@cloudscape-design/components/checkbox";
-import ColumnLayout from "@cloudscape-design/components/column-layout";
-import Container from "@cloudscape-design/components/container";
-import Flashbar, { type FlashbarProps } from "@cloudscape-design/components/flashbar";
-import FormField from "@cloudscape-design/components/form-field";
-import Header from "@cloudscape-design/components/header";
-import Input from "@cloudscape-design/components/input";
-import KeyValuePairs from "@cloudscape-design/components/key-value-pairs";
-import Select, { type SelectProps } from "@cloudscape-design/components/select";
+import Modal from "@cloudscape-design/components/modal";
+import type { SelectProps } from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
-import Toggle from "@cloudscape-design/components/toggle";
 import Wizard, { type WizardProps } from "@cloudscape-design/components/wizard";
+import { formatMessage } from "@/app/components/collection-states";
+import { useNotifications } from "@/app/components/notifications";
+import { InfoLink, usePageHelp } from "@/app/components/page-meta";
+import { formatResourceBytes, isStorageActive } from "@/app/lib/resource-api";
+import { requestResource } from "@/app/lib/resource-request";
+import { useTranslation } from "@/app/lib/use-translation";
+import {
+  buildCreateContainerBody,
+  INITIAL_FORM,
+  STEP_IDS,
+  stepHasErrors,
+  validateForm,
+  type ContainerForm,
+  type FieldName,
+  type StepId,
+} from "./_components/container-form";
+import {
+  AdditionalStep,
+  GeneralStep,
+  NetworkStep,
+  ResourcesStep,
+  ReviewStep,
+  TemplateStep,
+  type LoadStatus,
+  type NodeResources,
+} from "./_components/wizard-steps";
 
-interface NodeSummary {
-  node: string;
-  status: string;
-}
+interface NodeSummary { node: string; status: string }
+interface PoolSummary { poolid: string; comment?: string }
+interface StorageSummary { storage: string; content?: string; active?: number; enabled?: number }
+interface StorageContentItem { volid: string; size?: number }
+interface NetworkInterfaceSummary { iface: string; type: string }
 
-interface ClusterNextId {
-  vmid?: number | string;
-}
+const W = "containers.wizard";
 
-interface StorageSummary {
-  storage: string;
-  content?: string;
-  active?: number;
-  enabled?: number;
-}
-
-interface StorageContentItem {
-  volid: string;
-}
-
-interface NetworkInterfaceSummary {
-  iface: string;
-  type: string;
-}
-
-interface ValidationResult {
-  message: string;
-  stepIndex: number;
-}
-
-async function fetchProxmox<T>(path: string, init?: RequestInit): Promise<T> {
-  return requestResource<T>(path, init);
-}
-
-function optionLabel(option: SelectProps.Option | null) {
-  return option?.label ?? "-";
-}
-
-function optionValue(option: SelectProps.Option | null) {
-  return option?.value ?? "";
-}
-
-function yesNo(value: boolean) {
-  return value ? "Yes" : "No";
+function byLabel(left: SelectProps.Option, right: SelectProps.Option) {
+  return String(left.label).localeCompare(String(right.label));
 }
 
 function storageSupportsContent(storage: StorageSummary, contentType: string) {
-  return isStorageActive(storage) && (storage.content ?? "")
-    .split(",")
-    .map((entry) => entry.trim())
-    .includes(contentType);
+  return isStorageActive(storage) && (storage.content ?? "").split(",").map((entry) => entry.trim()).includes(contentType);
+}
+
+function errorMessage(error: unknown, fallback: string) {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
+interface NodeResourceState {
+  node: string;
+  status: LoadStatus;
+  templates: SelectProps.OptionGroup[];
+  storages: SelectProps.Option[];
+  bridges: SelectProps.Option[];
 }
 
 export default function CreateContainerPage() {
+  usePageHelp("containers.create");
   const router = useRouter();
+  const { t } = useTranslation();
+  const { addSuccess } = useNotifications();
+
+  const [form, setForm] = useState<ContainerForm>(INITIAL_FORM);
+  const [dirty, setDirty] = useState(false);
   const [activeStepIndex, setActiveStepIndex] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [nodeResourcesLoading, setNodeResourcesLoading] = useState(false);
+  const [validatedSteps, setValidatedSteps] = useState<ReadonlySet<StepId>>(new Set());
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [flashbarItems, setFlashbarItems] = useState<FlashbarProps.MessageDefinition[]>([]);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [leaveVisible, setLeaveVisible] = useState(false);
 
-  const [containerName, setContainerName] = useState("");
-  const [containerId, setContainerId] = useState("");
-  const [nodeOptions, setNodeOptions] = useState<ReadonlyArray<SelectProps.Option>>([]);
-  const [selectedNode, setSelectedNode] = useState<SelectProps.Option | null>(null);
-  const [templateOptions, setTemplateOptions] = useState<ReadonlyArray<SelectProps.Option>>([]);
-  const [selectedTemplate, setSelectedTemplate] = useState<SelectProps.Option | null>(null);
-  const [cores, setCores] = useState("1");
-  const [memory, setMemory] = useState("512");
-  const [swap, setSwap] = useState("512");
-  const [diskSize, setDiskSize] = useState("8");
-  const [storageOptions, setStorageOptions] = useState<ReadonlyArray<SelectProps.Option>>([]);
-  const [selectedStorage, setSelectedStorage] = useState<SelectProps.Option | null>(null);
-  const [bridgeOptions, setBridgeOptions] = useState<ReadonlyArray<SelectProps.Option>>([]);
-  const [selectedBridge, setSelectedBridge] = useState<SelectProps.Option | null>(null);
-  const [ipAddress, setIpAddress] = useState("");
-  const [gateway, setGateway] = useState("");
-  const [dnsServer, setDnsServer] = useState("");
-  const [rootPassword, setRootPassword] = useState("");
-  const [startOnBoot, setStartOnBoot] = useState(false);
-  const [unprivileged, setUnprivileged] = useState(true);
-  const [nestingEnabled, setNestingEnabled] = useState(false);
+  const [nodes, setNodes] = useState<SelectProps.Option[]>([]);
+  const [nodesStatus, setNodesStatus] = useState<LoadStatus>("loading");
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadInitial, setReloadInitial] = useState(0);
+  const [pools, setPools] = useState<SelectProps.Option[]>([]);
+  const [poolsStatus, setPoolsStatus] = useState<LoadStatus>("loading");
+  const [nodeResources, setNodeResources] = useState<NodeResourceState | null>(null);
+  const [reloadNodeResources, setReloadNodeResources] = useState(0);
 
-  const loadInitialData = useCallback(async () => {
-    try {
-      setLoading(true);
-      const [nodes, nextId] = await Promise.all([
-        fetchProxmox<NodeSummary[]>("/api/proxmox/nodes"),
-        fetchProxmox<number | string | ClusterNextId>("/api/proxmox/cluster/nextid"),
-      ]);
-
-      const onlineNodeOptions = (nodes ?? [])
-        .filter((node) => node.status === "online")
-        .map((node) => ({ label: node.node, value: node.node }))
-        .sort((left, right) => optionLabel(left).localeCompare(optionLabel(right)));
-
-      const normalizedNextId =
-        typeof nextId === "object" && nextId !== null && "vmid" in nextId ? nextId.vmid : nextId;
-
-      setNodeOptions(onlineNodeOptions);
-      setContainerId(normalizedNextId ? String(normalizedNextId) : "");
-      setError(null);
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "Failed to load container creation data");
-    } finally {
-      setLoading(false);
-    }
+  const setField = useCallback(<K extends FieldName>(field: K, value: ContainerForm[K]) => {
+    setForm((current) => ({ ...current, [field]: value }));
+    setDirty(true);
   }, []);
 
+  // Online nodes and the next free CT ID.
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- Start the external API request and its loading indicator when this view mounts.
-    void loadInitialData();
-  }, [loadInitialData]);
-
-  useEffect(() => {
-    const node = optionValue(selectedNode);
-
-    if (!node) return;
-
     let cancelled = false;
-
-    const loadNodeResources = async () => {
+    const run = async () => {
       try {
-        setNodeResourcesLoading(true);
-        const storages = await fetchProxmox<StorageSummary[]>(`/api/proxmox/nodes/${node}/storage`);
-
-        if (cancelled) {
-          return;
-        }
-
-        const rootdirStorageOptions = (storages ?? [])
-          .filter((storage) => storageSupportsContent(storage, "rootdir"))
-          .map((storage) => ({ label: storage.storage, value: storage.storage }))
-          .sort((left, right) => optionLabel(left).localeCompare(optionLabel(right)));
-
-        const templateStorages = (storages ?? []).filter((storage) => storageSupportsContent(storage, "vztmpl"));
-
-        const [templateGroups, networks] = await Promise.all([
-          Promise.all(
-            templateStorages.map(async (storage) => {
-              try {
-                return await fetchProxmox<StorageContentItem[]>(
-                  `/api/proxmox/nodes/${node}/storage/${storage.storage}/content?content=vztmpl`,
-                );
-              } catch {
-                return [];
-              }
-            }),
-          ),
-          fetchProxmox<NetworkInterfaceSummary[]>(`/api/proxmox/nodes/${node}/network`),
+        const [nodeList, nextId] = await Promise.all([
+          requestResource<NodeSummary[]>("/api/proxmox/nodes"),
+          requestResource<number | string | { vmid?: number | string }>("/api/proxmox/cluster/nextid"),
         ]);
-
-        if (cancelled) {
-          return;
-        }
-
-        const templateMap = new Map<string, SelectProps.Option>();
-        templateGroups.flat().forEach((item) => {
-          if (item?.volid) {
-            templateMap.set(item.volid, { label: item.volid, value: item.volid });
-          }
-        });
-
-        const networkBridgeOptions = (networks ?? [])
-          .filter((network) => network.type === "bridge" || network.type === "OVSBridge")
-          .map((network) => ({ label: network.iface, value: network.iface }))
-          .sort((left, right) => optionLabel(left).localeCompare(optionLabel(right)));
-
-        const nextTemplateOptions = Array.from(templateMap.values()).sort((left, right) =>
-          optionLabel(left).localeCompare(optionLabel(right)),
-        );
-
-        setStorageOptions(rootdirStorageOptions);
-        setSelectedStorage((current) =>
-          current && rootdirStorageOptions.some((option) => option.value === current.value) ? current : null,
-        );
-        setTemplateOptions(nextTemplateOptions);
-        setSelectedTemplate((current) => (current && templateMap.has(String(current.value)) ? current : null));
-        setBridgeOptions(networkBridgeOptions);
-        setSelectedBridge((current) =>
-          current && networkBridgeOptions.some((option) => option.value === current.value) ? current : null,
-        );
-        setError(null);
-      } catch (loadError) {
-        if (!cancelled) {
-          setError(loadError instanceof Error ? loadError.message : "Failed to load node resources");
-          setTemplateOptions([]);
-          setSelectedTemplate(null);
-          setStorageOptions([]);
-          setSelectedStorage(null);
-          setBridgeOptions([]);
-          setSelectedBridge(null);
-        }
-      } finally {
-        if (!cancelled) {
-          setNodeResourcesLoading(false);
-        }
+        if (cancelled) return;
+        const normalizedNextId = typeof nextId === "object" && nextId !== null && "vmid" in nextId ? nextId.vmid : nextId;
+        setNodes((nodeList ?? []).filter((node) => node.status === "online").map((node) => ({ label: node.node, value: node.node })).sort(byLabel));
+        setNodesStatus("finished");
+        setLoadError(null);
+        // Keep an ID that the person already typed.
+        setForm((current) => (current.ctid || !normalizedNextId ? current : { ...current, ctid: String(normalizedNextId) }));
+      } catch (error) {
+        if (cancelled) return;
+        setNodesStatus("error");
+        setLoadError(error instanceof Error ? error.message : "");
       }
     };
+    void run();
+    return () => { cancelled = true; };
+  }, [reloadInitial]);
 
-    void loadNodeResources();
-
-    return () => {
-      cancelled = true;
+  // Resource pools are optional: a failure only affects the pool field.
+  useEffect(() => {
+    let cancelled = false;
+    const run = async () => {
+      try {
+        const list = await requestResource<PoolSummary[]>("/api/proxmox/pools");
+        if (cancelled) return;
+        setPools((list ?? []).map((pool) => ({ label: pool.poolid, value: pool.poolid, description: pool.comment || undefined })).sort(byLabel));
+        setPoolsStatus("finished");
+      } catch {
+        if (!cancelled) setPoolsStatus("error");
+      }
     };
-  }, [selectedNode]);
+    void run();
+    return () => { cancelled = true; };
+  }, []);
 
-  const validateForm = useCallback((): ValidationResult | null => {
-    if (nodeResourcesLoading) return { message: "Wait for node resources to finish loading.", stepIndex: 0 };
-    if (!containerName.trim()) {
-      return { message: "Container Name is required.", stepIndex: 0 };
-    }
-    if (!optionValue(selectedNode)) {
-      return { message: "Node is required.", stepIndex: 0 };
-    }
-    if (!isValidVmid(containerId)) {
-      return { message: "Container ID is required.", stepIndex: 0 };
-    }
-    if (!optionValue(selectedTemplate)) {
-      return { message: "Template is required.", stepIndex: 1 };
-    }
-    if (!optionValue(selectedStorage)) {
-      return { message: "Storage is required.", stepIndex: 2 };
-    }
-    if (!optionValue(selectedBridge)) {
-      return { message: "Network Bridge is required.", stepIndex: 3 };
-    }
-    if (!isIntegerInRange(cores, 1) || !isIntegerInRange(memory, 16) || !isIntegerInRange(swap, 0)) return { message: "CPU cores and memory must be positive integers; swap must be a non-negative integer.", stepIndex: 2 };
-    if (!Number.isFinite(Number(diskSize)) || Number(diskSize) <= 0) return { message: "Disk size must be a positive number.", stepIndex: 2 };
-    if (!rootPassword) {
-      return { message: "Root Password is required.", stepIndex: 3 };
-    }
-    return null;
-  }, [containerId, containerName, cores, memory, swap, diskSize, nodeResourcesLoading, rootPassword, selectedBridge, selectedNode, selectedStorage, selectedTemplate]);
+  // Templates, root disk storage, and bridges of the selected node.
+  const selectedNode = form.node?.value ?? "";
+  useEffect(() => {
+    if (!selectedNode) return;
+    let cancelled = false;
+    const run = async () => {
+      const node = encodeURIComponent(selectedNode);
+      try {
+        const storages = await requestResource<StorageSummary[]>(`/api/proxmox/nodes/${node}/storage`);
+        if (cancelled) return;
+        const rootdirStorages = (storages ?? [])
+          .filter((storage) => storageSupportsContent(storage, "rootdir"))
+          .map((storage) => ({ label: storage.storage, value: storage.storage }))
+          .sort(byLabel);
+        const templateStorages = (storages ?? []).filter((storage) => storageSupportsContent(storage, "vztmpl"));
+        const [templateGroups, networks] = await Promise.all([
+          Promise.all(templateStorages.map(async (storage) => {
+            try {
+              const content = await requestResource<StorageContentItem[]>(`/api/proxmox/nodes/${node}/storage/${encodeURIComponent(storage.storage)}/content?content=vztmpl`);
+              return { storage: storage.storage, items: content ?? [] };
+            } catch {
+              return { storage: storage.storage, items: [] };
+            }
+          })),
+          requestResource<NetworkInterfaceSummary[]>(`/api/proxmox/nodes/${node}/network`),
+        ]);
+        if (cancelled) return;
+        const seen = new Set<string>();
+        const templates = templateGroups
+          .map((group) => ({
+            label: group.storage,
+            options: group.items
+              .filter((item) => item?.volid && !seen.has(item.volid) && seen.add(item.volid))
+              .map((item) => ({
+                label: item.volid.split("/").pop() ?? item.volid,
+                value: item.volid,
+                labelTag: item.size ? formatResourceBytes(item.size) : undefined,
+              }))
+              .sort(byLabel),
+          }))
+          .filter((group) => group.options.length > 0);
+        const bridges = (networks ?? [])
+          .filter((network) => network.type === "bridge" || network.type === "OVSBridge")
+          .map((network) => ({ label: network.iface, value: network.iface }))
+          .sort(byLabel);
+        setNodeResources({ node: selectedNode, status: "finished", templates, storages: rootdirStorages, bridges });
+        // Keep choices that the node still offers.
+        setForm((current) => ({
+          ...current,
+          template: current.template && seen.has(String(current.template.value)) ? current.template : null,
+          storage: current.storage && rootdirStorages.some((option) => option.value === current.storage?.value) ? current.storage : null,
+          bridge: current.bridge && bridges.some((option) => option.value === current.bridge?.value) ? current.bridge : null,
+        }));
+      } catch {
+        if (!cancelled) setNodeResources({ node: selectedNode, status: "error", templates: [], storages: [], bridges: [] });
+      }
+    };
+    void run();
+    return () => { cancelled = true; };
+  }, [selectedNode, reloadNodeResources]);
 
-  const handleSubmit = useCallback(async () => {
-    const validationResult = validateForm();
+  const resources: NodeResources = useMemo(() => {
+    const current = nodeResources && nodeResources.node === selectedNode ? nodeResources : null;
+    return {
+      status: current?.status ?? "loading",
+      templates: current?.templates ?? [],
+      storages: current?.storages ?? [],
+      bridges: current?.bridges ?? [],
+      retry: () => {
+        setNodeResources((state) => (state ? { ...state, status: "loading" } : state));
+        setReloadNodeResources((value) => value + 1);
+      },
+    };
+  }, [nodeResources, selectedNode]);
 
-    if (validationResult) {
-      setError(validationResult.message);
-      setActiveStepIndex(validationResult.stepIndex);
+  const onNodeChange = useCallback((node: SelectProps.Option | null) => {
+    setForm((current) => (current.node?.value === node?.value ? current : { ...current, node, template: null, storage: null, bridge: null }));
+    setDirty(true);
+  }, []);
+
+  const errors = useMemo(() => validateForm(form), [form]);
+  const errorFor = useCallback((step: StepId) => (field: FieldName) => {
+    const key = validatedSteps.has(step) ? errors[field] : undefined;
+    return key ? t(`${W}.errors.${key}`) : undefined;
+  }, [errors, validatedSteps, t]);
+
+  const markValidated = (steps: readonly StepId[]) => {
+    setValidatedSteps((current) => new Set([...current, ...steps]));
+  };
+
+  const navigate = (requestedStepIndex: number) => {
+    if (requestedStepIndex > activeStepIndex) {
+      // Validate each step that the person moves past, and stop at the first step with errors.
+      const passing = STEP_IDS.slice(activeStepIndex, requestedStepIndex);
+      markValidated(passing);
+      const failing = passing.findIndex((step) => stepHasErrors(step, errors));
+      if (failing >= 0) {
+        setActiveStepIndex(activeStepIndex + failing);
+        return;
+      }
+    }
+    setSubmitError(null);
+    setActiveStepIndex(requestedStepIndex);
+  };
+
+  const submit = async () => {
+    if (submitting) return;
+    markValidated(STEP_IDS);
+    const failing = STEP_IDS.findIndex((step) => stepHasErrors(step, errors));
+    if (failing >= 0) {
+      setActiveStepIndex(failing);
       return;
     }
-
-    const node = optionValue(selectedNode);
-    const storage = optionValue(selectedStorage);
-    const template = optionValue(selectedTemplate);
-    const bridge = optionValue(selectedBridge);
-    const ipValue = ipAddress.trim() || "dhcp";
-    const net0Parts = [`name=eth0`, `bridge=${bridge}`, `ip=${ipValue}`, `firewall=1`];
-
-    if (gateway.trim()) {
-      net0Parts.push(`gw=${gateway.trim()}`);
-    }
-
-    const body = new URLSearchParams({
-      vmid: containerId,
-      hostname: containerName.trim(),
-      cores,
-      memory,
-      swap,
-      ostemplate: template,
-      rootfs: `${storage}:${diskSize}`,
-      net0: net0Parts.join(","),
-      password: rootPassword,
-      onboot: startOnBoot ? "1" : "0",
-      unprivileged: unprivileged ? "1" : "0",
-    });
-
-    if (dnsServer.trim()) {
-      body.set("nameserver", dnsServer.trim());
-    }
-
-    if (nestingEnabled) {
-      body.set("features", "nesting=1");
-    }
-
     try {
       setSubmitting(true);
-      setError(null);
-
-      await requestResource<string>(`/api/proxmox/nodes/${node}/lxc`, {
+      setSubmitError(null);
+      await requestResource<string>(`/api/proxmox/nodes/${encodeURIComponent(selectedNode)}/lxc`, {
         method: "POST",
         cache: "no-store",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: body.toString(),
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: buildCreateContainerBody(form).toString(),
       });
-
-      setFlashbarItems([
-        {
-          type: "success",
-          content: `Container ${containerName.trim()} is being created. Redirecting to containers...`,
-          dismissible: true,
-          id: "container-create-success",
-        },
-      ]);
-
+      addSuccess(formatMessage(t(`${W}.createStarted`), { name: form.hostname.trim(), id: form.ctid.trim() }));
       router.push("/containers");
-    } catch (submitError) {
-      setError(submitError instanceof Error ? submitError.message : "Failed to create container");
+    } catch (error) {
+      setSubmitError(errorMessage(error, t(`${W}.errors.createFailed`)));
     } finally {
       setSubmitting(false);
     }
-  }, [
-    containerId,
-    containerName,
-    cores,
-    diskSize,
-    dnsServer,
-    gateway,
-    ipAddress,
-    memory,
-    nestingEnabled,
-    rootPassword,
-    router,
-    selectedBridge,
-    selectedNode,
-    selectedStorage,
-    selectedTemplate,
-    startOnBoot,
-    swap,
-    unprivileged,
-    validateForm,
-  ]);
+  };
 
-  const reviewSections = useMemo(
-    () => [
-      {
-        title: "Name and node",
-        stepIndex: 0,
-        items: [
-          { label: "Container Name", value: containerName || "-" },
-          { label: "Node", value: optionLabel(selectedNode) },
-          { label: "Container ID", value: containerId || "-" },
-        ],
-      },
-      {
-        title: "OS template",
-        stepIndex: 1,
-        items: [{ label: "Template", value: optionLabel(selectedTemplate) }],
-      },
-      {
-        title: "Resources",
-        stepIndex: 2,
-        items: [
-          { label: "CPU Cores", value: cores },
-          { label: "Memory in MB", value: memory },
-          { label: "Swap in MB", value: swap },
-          { label: "Disk Size in GB", value: diskSize },
-          { label: "Storage", value: optionLabel(selectedStorage) },
-        ],
-      },
-      {
-        title: "Network and options",
-        stepIndex: 3,
-        items: [
-          { label: "Network Bridge", value: optionLabel(selectedBridge) },
-          { label: "IP Address", value: ipAddress.trim() || "dhcp" },
-          { label: "Gateway", value: gateway.trim() || "-" },
-          { label: "DNS Server", value: dnsServer.trim() || "-" },
-          { label: "Root Password", value: rootPassword ? "••••••••" : "-" },
-          { label: "Start on boot", value: yesNo(startOnBoot) },
-          { label: "Unprivileged container", value: yesNo(unprivileged) },
-          { label: "Enable nesting", value: yesNo(nestingEnabled) },
-        ],
-      },
-    ],
-    [
-      containerId,
-      containerName,
-      cores,
-      diskSize,
-      dnsServer,
-      gateway,
-      ipAddress,
-      memory,
-      nestingEnabled,
-      rootPassword,
-      selectedBridge,
-      selectedNode,
-      selectedStorage,
-      selectedTemplate,
-      startOnBoot,
-      swap,
-      unprivileged,
-    ],
-  );
+  const cancel = () => {
+    if (dirty) setLeaveVisible(true);
+    else router.push("/containers");
+  };
 
-  const steps = useMemo<WizardProps.Step[]>(
-    () => [
-      {
-        title: "Name and Node",
-        content: (
-          <Container header={<Header variant="h2">Container details</Header>}>
-            <SpaceBetween size="l">
-              <FormField label="Container Name" description="Give this container a memorable hostname." stretch>
-                <Input
-                  value={containerName}
-                  onChange={({ detail }) => setContainerName(detail.value)}
-                  placeholder="my-container-01"
-                />
-              </FormField>
-              <FormField label="Node" description="Only online nodes are available for launching." stretch>
-                <Select
-                  selectedOption={selectedNode}
-                  onChange={({ detail }) => { setSelectedNode(detail.selectedOption); setNodeResourcesLoading(false); setTemplateOptions([]); setSelectedTemplate(null); setStorageOptions([]); setSelectedStorage(null); setBridgeOptions([]); setSelectedBridge(null); }}
-                  options={nodeOptions}
-                  placeholder="Choose a node"
-                  loadingText="Loading nodes"
-                  filteringType="auto"
-                  statusType={loading ? "loading" : "finished"}
-                />
-              </FormField>
-              <FormField label="Container ID" description="This value is auto-filled from the cluster and can be edited." stretch>
-                <Input
-                  value={containerId}
-                  type="number"
-                  inputMode="numeric"
-                  onChange={({ detail }) => setContainerId(detail.value)}
-                />
-              </FormField>
-            </SpaceBetween>
-          </Container>
-        ),
-      },
-      {
-        title: "OS Template",
-        content: (
-          <Container header={<Header variant="h2">Operating system</Header>}>
-            <FormField
-              label="Template"
-              stretch
-              description={!selectedNode ? "Select a node first" : "Choose an LXC template for the container root filesystem."}
-            >
-              <Select
-                selectedOption={selectedTemplate}
-                onChange={({ detail }) => setSelectedTemplate(detail.selectedOption)}
-                options={templateOptions}
-                placeholder={!selectedNode ? "Select a node first" : "Choose a template"}
-                empty="No LXC templates available"
-                loadingText="Loading templates"
-                filteringType="auto"
-                statusType={!selectedNode ? "pending" : nodeResourcesLoading ? "loading" : "finished"}
-                disabled={!selectedNode}
-              />
-            </FormField>
-          </Container>
-        ),
-      },
-      {
-        title: "Resources",
-        content: (
-          <Container header={<Header variant="h2">Resources</Header>}>
-            <ColumnLayout columns={2} variant="text-grid">
-              <FormField label="CPU Cores" stretch>
-                <Input value={cores} type="number" inputMode="numeric" onChange={({ detail }) => setCores(detail.value)} />
-              </FormField>
-              <FormField label="Memory in MB" stretch>
-                <Input value={memory} type="number" inputMode="numeric" onChange={({ detail }) => setMemory(detail.value)} />
-              </FormField>
-              <FormField label="Swap in MB" stretch>
-                <Input value={swap} type="number" inputMode="numeric" onChange={({ detail }) => setSwap(detail.value)} />
-              </FormField>
-              <FormField label="Disk Size in GB" stretch>
-                <Input value={diskSize} type="number" inputMode="numeric" onChange={({ detail }) => setDiskSize(detail.value)} />
-              </FormField>
-              <FormField label="Storage" stretch>
-                <Select
-                  selectedOption={selectedStorage}
-                  onChange={({ detail }) => setSelectedStorage(detail.selectedOption)}
-                  options={storageOptions}
-                  placeholder={!selectedNode ? "Select a node first" : "Choose storage"}
-                  empty="No root filesystem storage available"
-                  loadingText="Loading storage"
-                  statusType={!selectedNode ? "pending" : nodeResourcesLoading ? "loading" : "finished"}
-                  disabled={!selectedNode}
-                />
-              </FormField>
-            </ColumnLayout>
-          </Container>
-        ),
-      },
-      {
-        title: "Network and Options",
-        content: (
-          <SpaceBetween size="l">
-            <Container header={<Header variant="h2">Network</Header>}>
-              <ColumnLayout columns={2} variant="text-grid">
-                <FormField label="Network Bridge" stretch>
-                  <Select
-                    selectedOption={selectedBridge}
-                    onChange={({ detail }) => setSelectedBridge(detail.selectedOption)}
-                    options={bridgeOptions}
-                    placeholder={!selectedNode ? "Select a node first" : "Choose a bridge"}
-                    empty="No bridges available"
-                    loadingText="Loading network bridges"
-                    statusType={!selectedNode ? "pending" : nodeResourcesLoading ? "loading" : "finished"}
-                    disabled={!selectedNode}
-                  />
-                </FormField>
-                <FormField
-                  label="IP Address"
-                  description="Use DHCP or specify static IP e.g. 192.168.1.100/24"
-                  stretch
-                >
-                  <Input value={ipAddress} onChange={({ detail }) => setIpAddress(detail.value)} placeholder="dhcp" />
-                </FormField>
-                <FormField label="Gateway" stretch>
-                  <Input value={gateway} onChange={({ detail }) => setGateway(detail.value)} />
-                </FormField>
-                <FormField label="DNS Server" stretch>
-                  <Input value={dnsServer} onChange={({ detail }) => setDnsServer(detail.value)} />
-                </FormField>
-              </ColumnLayout>
-            </Container>
-            <Container header={<Header variant="h2">Options</Header>}>
-              <ColumnLayout columns={2} variant="text-grid">
-                <FormField label="Root Password" stretch>
-                  <Input value={rootPassword} type="password" onChange={({ detail }) => setRootPassword(detail.value)} />
-                </FormField>
-                <FormField label="Start on boot" stretch>
-                  <Toggle checked={startOnBoot} onChange={({ detail }) => setStartOnBoot(detail.checked)}>
-                    Start automatically after host boot
-                  </Toggle>
-                </FormField>
-                <FormField label="Unprivileged container" stretch>
-                  <Toggle checked={unprivileged} onChange={({ detail }) => setUnprivileged(detail.checked)}>
-                    Use an unprivileged container
-                  </Toggle>
-                </FormField>
-                <FormField label="Enable nesting" stretch>
-                  <Checkbox checked={nestingEnabled} onChange={({ detail }) => setNestingEnabled(detail.checked)}>
-                    Allow nested container workloads
-                  </Checkbox>
-                </FormField>
-              </ColumnLayout>
-            </Container>
-          </SpaceBetween>
-        ),
-      },
-      {
-        title: "Review and Create",
-        content: (
-          <SpaceBetween size="l">
-            {reviewSections.map((section) => (
-              <Container
-                key={section.title}
-                header={
-                  <Header
-                    variant="h2"
-                    actions={
-                      <Button variant="normal" onClick={() => setActiveStepIndex(section.stepIndex)}>
-                        Edit
-                      </Button>
-                    }
-                  >
-                    {section.title}
-                  </Header>
-                }
-              >
-                <KeyValuePairs columns={2} items={section.items} />
-              </Container>
-            ))}
-          </SpaceBetween>
-        ),
-      },
-    ],
-    [
-      containerId,
-      containerName,
-      cores,
-      diskSize,
-      dnsServer,
-      gateway,
-      ipAddress,
-      loading,
-      memory,
-      nestingEnabled,
-      nodeOptions,
-      nodeResourcesLoading,
-      reviewSections,
-      rootPassword,
-      selectedBridge,
-      selectedNode,
-      selectedStorage,
-      selectedTemplate,
-      startOnBoot,
-      storageOptions,
-      swap,
-      templateOptions,
-      unprivileged,
-      bridgeOptions,
-    ],
-  );
+  const poolOptions = useMemo<SelectProps.Option[]>(() => [{ label: t(`${W}.fields.noPool`), value: "" }, ...pools], [pools, t]);
+  const stepProps = (step: StepId) => ({ form, setField, error: errorFor(step) });
+
+  const steps: WizardProps.Step[] = [
+    {
+      title: t(`${W}.steps.general`),
+      description: t(`${W}.descriptions.general`),
+      info: <InfoLink helpId="containers.create.general" />,
+      content: <GeneralStep {...stepProps("general")} nodes={nodes} nodesStatus={nodesStatus} pools={poolOptions} poolsStatus={poolsStatus} onNodeChange={onNodeChange} />,
+    },
+    {
+      title: t(`${W}.steps.template`),
+      description: t(`${W}.descriptions.template`),
+      info: <InfoLink helpId="containers.create.template" />,
+      content: <TemplateStep {...stepProps("template")} resources={resources} />,
+    },
+    {
+      title: t(`${W}.steps.resources`),
+      description: t(`${W}.descriptions.resources`),
+      info: <InfoLink helpId="containers.create.resources" />,
+      content: <ResourcesStep {...stepProps("resources")} resources={resources} />,
+    },
+    {
+      title: t(`${W}.steps.network`),
+      description: t(`${W}.descriptions.network`),
+      info: <InfoLink helpId="containers.create.network" />,
+      content: <NetworkStep {...stepProps("network")} resources={resources} />,
+    },
+    {
+      title: t(`${W}.steps.additional`),
+      description: t(`${W}.descriptions.additional`),
+      info: <InfoLink helpId="containers.create.additional" />,
+      isOptional: true,
+      content: <AdditionalStep {...stepProps("additional")} />,
+    },
+    {
+      title: t(`${W}.steps.review`),
+      description: t(`${W}.descriptions.review`),
+      info: <InfoLink helpId="containers.create" />,
+      errorText: submitError ? <>{t(`${W}.errors.createFailed`)} {submitError}</> : undefined,
+      content: <ReviewStep form={form} onEdit={(step) => setActiveStepIndex(STEP_IDS.indexOf(step))} />,
+    },
+  ];
 
   return (
     <SpaceBetween size="l">
-      <Header variant="h1">Create container</Header>
-      {flashbarItems.length > 0 ? <Flashbar items={flashbarItems.map((item) => ({ ...item, onDismiss: item.onDismiss ?? (() => setFlashbarItems((current) => current.filter((entry) => entry.id !== item.id))) }))} /> : null}
-      {error ? (
-        <Alert type="error" header="Unable to create container">
-          {error}
+      {loadError !== null ? (
+        <Alert
+          type="error"
+          header={t(`${W}.errors.loadFailed`)}
+          action={<Button onClick={() => { setNodesStatus("loading"); setLoadError(null); setReloadInitial((value) => value + 1); }}>{t(`${W}.fields.retry`)}</Button>}
+        >
+          {loadError || t(`${W}.errors.loadFailed`)}
         </Alert>
       ) : null}
-      {loading ? (
-        <Container>
-          <Box color="text-body-secondary">Loading container creation wizard...</Box>
-        </Container>
-      ) : (
-        <Wizard
-          steps={steps}
-          activeStepIndex={activeStepIndex}
-          onNavigate={({ detail }) => setActiveStepIndex(detail.requestedStepIndex)}
-          onCancel={() => router.push("/containers")}
-          onSubmit={() => void handleSubmit()}
-          i18nStrings={{
-            submitButton: "Create container",
-            cancelButton: "Cancel",
-            previousButton: "Previous",
-            nextButton: "Next",
-            stepNumberLabel: (n) => `Step ${n}`,
-            collapsedStepsLabel: (n, total) => `Step ${n} of ${total}`,
-          }}
-          isLoadingNextStep={submitting || nodeResourcesLoading}
-        />
-      )}
+      <Wizard
+        steps={steps}
+        activeStepIndex={activeStepIndex}
+        onNavigate={({ detail }) => navigate(detail.requestedStepIndex)}
+        onCancel={cancel}
+        onSubmit={() => void submit()}
+        isLoadingNextStep={submitting}
+        allowSkipTo
+        i18nStrings={{
+          stepNumberLabel: (number) => formatMessage(t(`${W}.i18n.stepNumberLabel`), { number }),
+          collapsedStepsLabel: (number, total) => formatMessage(t(`${W}.i18n.collapsedStepsLabel`), { number, total }),
+          skipToButtonLabel: (_step, number) => formatMessage(t(`${W}.i18n.skipToButtonLabel`), { number }),
+          navigationAriaLabel: t(`${W}.i18n.navigationAriaLabel`),
+          errorIconAriaLabel: t(`${W}.i18n.errorIconAriaLabel`),
+          cancelButton: t(`${W}.i18n.cancelButton`),
+          previousButton: t(`${W}.i18n.previousButton`),
+          nextButton: t(`${W}.i18n.nextButton`),
+          optional: t(`${W}.i18n.optional`),
+          submitButton: t(`${W}.i18n.submitButton`),
+          nextButtonLoadingAnnouncement: t(`${W}.i18n.nextButtonLoadingAnnouncement`),
+          submitButtonLoadingAnnouncement: t(`${W}.i18n.submitButtonLoadingAnnouncement`),
+        }}
+      />
+      <Modal
+        visible={leaveVisible}
+        onDismiss={() => setLeaveVisible(false)}
+        header={t(`${W}.leave.header`)}
+        closeAriaLabel={t("common.close")}
+        footer={
+          <Box float="right">
+            <SpaceBetween direction="horizontal" size="xs">
+              <Button variant="link" onClick={() => setLeaveVisible(false)}>{t(`${W}.leave.cancel`)}</Button>
+              <Button variant="primary" onClick={() => router.push("/containers")}>{t(`${W}.leave.leave`)}</Button>
+            </SpaceBetween>
+          </Box>
+        }
+      >
+        {t(`${W}.leave.body`)}
+      </Modal>
     </SpaceBetween>
   );
 }

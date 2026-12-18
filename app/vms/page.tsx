@@ -1,138 +1,80 @@
 "use client";
 
-import { requestResource, useResourceTaskRefresh } from "@/app/lib/resource-request";
-import { GuestPowerConfirmation, type GuestPowerAction } from "@/app/lib/guest-power-confirmation";
-import { useSettings } from "@/app/components/settings-context";
-
-import { formatResourceBytes as formatBytes } from "@/app/lib/resource-api";
-
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useCollection } from "@cloudscape-design/collection-hooks";
 import { useRouter } from "next/navigation";
-import { useNotifications } from "@/app/components/notifications";
+import { useCollection } from "@cloudscape-design/collection-hooks";
 import Alert from "@cloudscape-design/components/alert";
-import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
+import ButtonDropdown, { type ButtonDropdownProps } from "@cloudscape-design/components/button-dropdown";
 import CollectionPreferences from "@cloudscape-design/components/collection-preferences";
 import Header from "@cloudscape-design/components/header";
-import Link from "@/app/components/app-link";
 import Pagination from "@cloudscape-design/components/pagination";
+import PropertyFilter from "@cloudscape-design/components/property-filter";
 import SpaceBetween from "@cloudscape-design/components/space-between";
-import StatusIndicator from "@cloudscape-design/components/status-indicator";
-import Table, { type TableProps } from "@cloudscape-design/components/table";
-import TextFilter from "@cloudscape-design/components/text-filter";
-import type { CollectionPreferencesProps } from "@cloudscape-design/components/collection-preferences";
-import Modal from "@cloudscape-design/components/modal";
-import Input from "@cloudscape-design/components/input";
-import FormField from "@cloudscape-design/components/form-field";
+import Table from "@cloudscape-design/components/table";
+import { EmptyState, NoMatchState, formatMessage } from "@/app/components/collection-states";
+import DeleteModal from "@/app/components/delete-modal";
+import { useNotifications } from "@/app/components/notifications";
+import { InfoLink, usePageHelp } from "@/app/components/page-meta";
+import { useSettings } from "@/app/components/settings-context";
+import { GuestPowerConfirmation, type GuestPowerAction } from "@/app/lib/guest-power-confirmation";
+import { requestResource, useResourceTaskRefresh } from "@/app/lib/resource-request";
 import { useTranslation } from "@/app/lib/use-translation";
+import CloneVmModal from "./_components/clone-vm-modal";
+import ConvertTemplateModal from "./_components/convert-template-modal";
+import MigrateVmModal from "./_components/migrate-vm-modal";
+import { useStoredPreferences } from "./_components/use-stored-preferences";
+import {
+  PAGE_SIZE_OPTIONS,
+  defaultPreferences,
+  parsePreferences,
+  toVmRow,
+  useVmTableConfig,
+  type VmResource,
+  type VmRow,
+} from "./_components/vm-table-config";
 
-interface VmSummary {
-  vmid: number;
-  template?: number;
-  name?: string;
-  node: string;
-  status: string;
-  cpu?: number;
-  mem?: number;
-  maxmem?: number;
-  disk?: number;
-  maxdisk?: number;
-  uptime?: number;
-}
+const PREFERENCES_KEY = "pve-vms-table-preferences";
 
-interface Preferences {
-  pageSize: number;
-  wrapLines: boolean;
-  stripedRows: boolean;
-  contentDensity: "comfortable" | "compact";
-  contentDisplay: ReadonlyArray<CollectionPreferencesProps.ContentDisplayItem>;
-}
+type VmDialog = { kind: "clone" | "migrate" | "template"; vm: VmRow };
 
-const DEFAULT_PREFERENCES: Preferences = {
-  pageSize: 20,
-  wrapLines: false,
-  stripedRows: true,
-  contentDensity: "comfortable",
-  contentDisplay: [
-    { id: "vmid", visible: true },
-    { id: "name", visible: true },
-    { id: "node", visible: true },
-    { id: "status", visible: true },
-    { id: "cpu", visible: true },
-    { id: "memory", visible: true },
-    { id: "disk", visible: true },
-    { id: "uptime", visible: true },
-  ],
-};
-
-
-
-function formatUptime(seconds: number): string {
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  return days > 0 ? `${days}d ${hours}h` : `${hours}h`;
-}
-
-function getVmStatusType(status: string) {
-  if (status === "running") {
-    return "success" as const;
-  }
-  if (status === "stopped") {
-    return "stopped" as const;
-  }
-  if (status === "paused") {
-    return "warning" as const;
-  }
-  return "info" as const;
-}
-
-function getStatusLabel(t: (key: string) => string, status: string) {
-  if (status === "running") return t("common.running");
-  if (status === "stopped") return t("common.stopped");
-  return status;
-}
-
-function interpolate(template: string, values: Record<string, string | number>) {
-  return Object.entries(values).reduce(
-    (result, [key, value]) => result.replaceAll(`{${key}}`, String(value)),
-    template,
-  );
-}
-
-async function fetchProxmox<T>(path: string, init?: RequestInit): Promise<T> {
-  return requestResource<T>(path, init);
+function guestLabel(vm: VmRow) {
+  return vm.name ? `${vm.name} (${vm.vmid})` : String(vm.vmid);
 }
 
 export default function VirtualMachinesPage() {
+  usePageHelp("vms.list");
   const router = useRouter();
-  const { confirmPowerActions } = useSettings();
-  const [pendingPowerAction, setPendingPowerAction] = useState<GuestPowerAction | null>(null);
   const { t } = useTranslation();
+  const { confirmPowerActions, pageSize, tableDensity, showVmTags } = useSettings();
   const { addError, trackTask } = useNotifications();
-  const [vms, setVms] = useState<VmSummary[]>([]);
-  const [selectedItems, setSelectedItems] = useState<VmSummary[]>([]);
+  const [vms, setVms] = useState<VmRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [preferences, setPreferences] = useState<Preferences>(DEFAULT_PREFERENCES);
   const [actionLoading, setActionLoading] = useState<GuestPowerAction | "delete" | null>(null);
+  const [pendingPowerAction, setPendingPowerAction] = useState<GuestPowerAction | null>(null);
+  const [deleteVisible, setDeleteVisible] = useState(false);
+  const [dialog, setDialog] = useState<VmDialog | null>(null);
+
+  const [storedPreferences, savePreferences] = useStoredPreferences(PREFERENCES_KEY);
+  const preferences = useMemo(
+    () => parsePreferences(storedPreferences, defaultPreferences(pageSize, tableDensity, showVmTags)),
+    [storedPreferences, pageSize, tableDensity, showVmTags],
+  );
+  const { columnDefinitions, contentDisplayOptions, filteringProperties, statusLabel } = useVmTableConfig(t);
 
   const loadVms = useCallback(async () => {
     try {
-      setLoading(true);
-      const resources = await fetchProxmox<Array<VmSummary & { type: string }>>("/api/proxmox/cluster/resources?type=vm");
-      const nextVms = (resources ?? []).filter((guest) => guest.type === "qemu").sort((a, b) => a.vmid - b.vmid);
-
-      setVms(nextVms);
-      setSelectedItems((current) => {
-        const vmids = new Set(nextVms.map((vm) => vm.vmid));
-        return current.filter((vm) => vmids.has(vm.vmid)).map((vm) => nextVms.find((v) => v.vmid === vm.vmid)!);
-      });
+      setRefreshing(true);
+      const resources = await requestResource<Array<VmResource & { type: string }>>("/api/proxmox/cluster/resources?type=vm");
+      setVms((resources ?? []).filter((guest) => guest.type === "qemu").sort((a, b) => a.vmid - b.vmid).map(toVmRow));
       setError(null);
     } catch (fetchError) {
-        setError(fetchError instanceof Error ? fetchError.message : t("vms.failedToLoadGeneric"));
+      setError(fetchError instanceof Error ? fetchError.message : t("vms.failedToLoadGeneric"));
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [t]);
 
@@ -143,20 +85,35 @@ export default function VirtualMachinesPage() {
     void loadVms();
   }, [loadVms]);
 
-  const hasSelection = selectedItems.length > 0;
+  const { items, actions, collectionProps, propertyFilterProps, filteredItemsCount, paginationProps } = useCollection(vms, {
+    propertyFiltering: { filteringProperties },
+    sorting: { defaultState: { sortingColumn: columnDefinitions[1] } },
+    pagination: { pageSize: preferences.pageSize },
+    selection: { trackBy: "vmid" },
+  });
+
+  // Keep the selection in sync with the latest data so that action availability reflects the current status.
+  const vmsById = useMemo(() => new Map(vms.map((vm) => [vm.vmid, vm])), [vms]);
+  const selectedItems = useMemo(
+    () => (collectionProps.selectedItems ?? []).flatMap((item) => vmsById.get(item.vmid) ?? []),
+    [collectionProps.selectedItems, vmsById],
+  );
+
+  const busy = actionLoading !== null;
+  const count = selectedItems.length;
+  const hasSelection = count > 0;
+  const single = count === 1 ? selectedItems[0] : null;
   const allStopped = hasSelection && selectedItems.every((vm) => vm.status === "stopped");
   const allRunning = hasSelection && selectedItems.every((vm) => vm.status === "running");
-  const canStart = allStopped && selectedItems.every((guest) => guest.template !== 1) && !actionLoading;
-  const canStop = allRunning && !actionLoading;
-  const canReboot = allRunning && !actionLoading;
-  const canDelete = allStopped && !actionLoading;
-  const canOpenConsole = selectedItems.length === 1 && selectedItems[0]?.status === "running" && !actionLoading;
+  const canStart = allStopped && selectedItems.every((vm) => vm.template !== 1);
+  const canConnect = !!single && single.status === "running" && !busy;
+  const canConvert = !!single && single.status === "stopped" && single.template !== 1;
 
   const runPowerAction = useCallback(async (action: GuestPowerAction) => {
     if (!selectedItems.length) return;
     setActionLoading(action);
     const results = await Promise.allSettled(selectedItems.map(async (vm) => {
-      const upid = await fetchProxmox<string>(`/api/proxmox/nodes/${encodeURIComponent(vm.node)}/qemu/${vm.vmid}/status/${action}`, { method: "POST" });
+      const upid = await requestResource<string>(`/api/proxmox/nodes/${encodeURIComponent(vm.node)}/qemu/${vm.vmid}/status/${action}`, { method: "POST" });
       if (upid) trackTask(upid, vm.node, `${action} ${vm.vmid}`);
     }));
     const failures = results.flatMap((result, index) => result.status === "rejected" ? [`${selectedItems[index].vmid}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`] : []);
@@ -171,342 +128,203 @@ export default function VirtualMachinesPage() {
     else setPendingPowerAction(action);
   };
 
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const [deleteConfirmText, setDeleteConfirmText] = useState("");
-
-  const deleteConfirmPhrase = selectedItems.length === 1
-    ? (selectedItems[0].name || String(selectedItems[0].vmid))
-    : t("common.delete");
-
-  const handleOpenDelete = () => {
-    setDeleteConfirmText("");
-    setShowDeleteConfirm(true);
-  };
-
-  const handleCloseDelete = () => {
-    setShowDeleteConfirm(false);
-    setDeleteConfirmText("");
-  };
-
-  const runDelete = useCallback(async () => {
-    if (selectedItems.length === 0 || deleteConfirmText !== deleteConfirmPhrase) return;
+  const runDelete = async () => {
+    if (!selectedItems.length) return;
+    const targets = selectedItems;
     try {
       setActionLoading("delete");
-      const results = await Promise.allSettled(selectedItems.map(async (vm) => {
-        const upid = await fetchProxmox<string>(`/api/proxmox/nodes/${encodeURIComponent(vm.node)}/qemu/${vm.vmid}`, { method: "DELETE" });
+      const results = await Promise.allSettled(targets.map(async (vm) => {
+        const upid = await requestResource<string>(`/api/proxmox/nodes/${encodeURIComponent(vm.node)}/qemu/${vm.vmid}`, { method: "DELETE" });
         if (upid) trackTask(upid, vm.node, `Delete ${vm.vmid}`);
       }));
-      const failedItems = selectedItems.filter((_, index) => results[index].status === "rejected");
+      const failedItems = targets.filter((_, index) => results[index].status === "rejected");
       if (failedItems.length) {
         for (const [index, result] of results.entries()) {
-          if (result.status === "rejected") addError(`${selectedItems[index].vmid}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
+          if (result.status === "rejected") addError(`${targets[index].vmid}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
         }
-        setSelectedItems(failedItems);
+        actions.setSelectedItems(failedItems);
         await loadVms();
         return;
       }
-
-      setSelectedItems([]);
-      setShowDeleteConfirm(false);
+      actions.setSelectedItems([]);
+      setDeleteVisible(false);
       await loadVms();
     } catch (deleteError) {
       addError(deleteError instanceof Error ? deleteError.message : t("vms.failedToDelete"));
     } finally {
       setActionLoading(null);
     }
-  }, [loadVms, selectedItems, trackTask, addError, t, deleteConfirmText, deleteConfirmPhrase]);
+  };
 
-  const columnDefinitions = useMemo<TableProps<VmSummary>["columnDefinitions"]>(
-    () => [
-      {
-        id: "vmid",
-        header: t("vms.vmid"),
-        cell: ({ vmid }) => <Link href={`/vms/${vmid}`}>{vmid}</Link>,
-        sortingField: "vmid",
-        isRowHeader: true,
-        minWidth: 120,
-      },
-      {
-        id: "name",
-        header: t("common.name"),
-        cell: ({ name }) => name ?? "-",
-        sortingField: "name",
-        minWidth: 180,
-      },
-      {
-        id: "node",
-        header: t("vms.node"),
-        cell: ({ node }) => node,
-        sortingField: "node",
-        minWidth: 160,
-      },
-      {
-        id: "status",
-        header: t("common.status"),
-        cell: ({ status }) => <StatusIndicator type={getVmStatusType(status)}>{getStatusLabel(t, status)}</StatusIndicator>,
-        sortingField: "status",
-        minWidth: 140,
-      },
-      {
-        id: "cpu",
-        header: t("common.cpuPercent"),
-        cell: ({ cpu }) => `${((cpu ?? 0) * 100).toFixed(1)}%`,
-        sortingComparator: (a, b) => (a.cpu ?? 0) - (b.cpu ?? 0),
-        minWidth: 120,
-      },
-      {
-        id: "memory",
-        header: t("vms.memory"),
-        cell: ({ mem, maxmem }) => `${formatBytes(mem ?? 0)} / ${formatBytes(maxmem ?? 0)}`,
-        sortingComparator: (a, b) => (a.mem ?? 0) - (b.mem ?? 0),
-        minWidth: 220,
-      },
-      {
-        id: "disk",
-        header: t("common.disk"),
-        cell: ({ disk, maxdisk }) => `${formatBytes(disk ?? 0)} / ${formatBytes(maxdisk ?? 0)}`,
-        sortingComparator: (a, b) => (a.disk ?? 0) - (b.disk ?? 0),
-        minWidth: 220,
-      },
-      {
-        id: "uptime",
-        header: t("vms.uptime"),
-        cell: ({ uptime }) => formatUptime(uptime ?? 0),
-        sortingComparator: (a, b) => (a.uptime ?? 0) - (b.uptime ?? 0),
-        minWidth: 140,
-      },
-    ],
-    [t],
+  const reasonUnless = (allowed: boolean, reasonKey: string) => (allowed ? undefined : t(reasonKey));
+  const powerItems: ButtonDropdownProps.Item[] = [
+    { id: "start", text: t("vms.list.start"), disabled: !canStart, disabledReason: reasonUnless(canStart, "vms.list.reasons.start") },
+    { id: "shutdown", text: t("vms.list.shutDown"), disabled: !allRunning, disabledReason: reasonUnless(allRunning, "vms.list.reasons.running") },
+    { id: "reboot", text: t("vms.list.reboot"), disabled: !allRunning, disabledReason: reasonUnless(allRunning, "vms.list.reasons.running") },
+    { id: "stop", text: t("vms.list.forceStop"), disabled: !allRunning, disabledReason: reasonUnless(allRunning, "vms.list.reasons.running") },
+  ];
+  const actionItems: ButtonDropdownProps.Item[] = [
+    { id: "clone", text: t("vms.list.clone.action"), disabled: !single, disabledReason: reasonUnless(!!single, "vms.list.reasons.one") },
+    { id: "migrate", text: t("vms.list.migrate.action"), disabled: !single, disabledReason: reasonUnless(!!single, "vms.list.reasons.one") },
+    { id: "template", text: t("vms.list.template.action"), disabled: !canConvert, disabledReason: reasonUnless(canConvert, "vms.list.reasons.convert") },
+    { id: "delete", text: t("vms.list.delete.action"), disabled: !allStopped, disabledReason: reasonUnless(allStopped, "vms.list.reasons.delete") },
+  ];
+
+  const onActionClick = (id: string) => {
+    if (id === "delete") setDeleteVisible(true);
+    else if (single && (id === "clone" || id === "migrate" || id === "template")) setDialog({ kind: id, vm: single });
+  };
+  const closeDialog = () => setDialog(null);
+  const dialogSubmitted = () => {
+    setDialog(null);
+    void loadVms();
+  };
+
+  const filteringOptions = useMemo(
+    () => (propertyFilterProps.filteringOptions ?? []).map((option) => (option.propertyKey === "state" ? { ...option, label: statusLabel(option.value) } : option)),
+    [propertyFilterProps.filteringOptions, statusLabel],
   );
-
-  const emptyState = (
-    <Box textAlign="center" margin={{ vertical: "xs" }}>
-      <SpaceBetween size="xxl">
-        <div>
-          <Box variant="strong">{t("vms.noInstances")}</Box>
-          <Box color="text-body-secondary" margin={{ top: "xs" }}>
-            {t("vms.noVirtualMachinesAvailable")}
-          </Box>
-        </div>
-         <Button onClick={() => router.push("/vms/create")}>{t("vms.launchInstance")}</Button>
-      </SpaceBetween>
-    </Box>
-  );
-
-  const noMatchState = (
-    <Box textAlign="center" margin={{ vertical: "xs" }}>
-      <SpaceBetween size="xxl">
-        <div>
-          <Box variant="strong">{t("common.noMatches")}</Box>
-          <Box color="text-body-secondary" margin={{ top: "xs" }}>
-            {t("vms.noVirtualMachinesMatch")}
-          </Box>
-        </div>
-        {/* eslint-disable-next-line react-hooks/immutability -- Cloudscape calls this event handler only after useCollection has returned its actions. */}
-        <Button onClick={() => actions.setFiltering("")}>{t("common.clearFilter")}</Button>
-      </SpaceBetween>
-    </Box>
-  );
-
-  const { actions, items, collectionProps, filterProps, filteredItemsCount, paginationProps } = useCollection(vms, {
-    filtering: {
-      filteringFunction: (item, filteringText) => {
-        const query = filteringText.trim().toLowerCase();
-        if (!query) {
-          return true;
-        }
-        return [
-          String(item.vmid),
-          item.name ?? "",
-          item.node,
-          item.status,
-          `${((item.cpu ?? 0) * 100).toFixed(1)}%`,
-          `${formatBytes(item.mem ?? 0)} / ${formatBytes(item.maxmem ?? 0)}`,
-          `${formatBytes(item.disk ?? 0)} / ${formatBytes(item.maxdisk ?? 0)}`,
-          formatUptime(item.uptime ?? 0),
-        ].some((value) => value.toLowerCase().includes(query));
-      },
-      empty: emptyState,
-      noMatch: noMatchState,
-    },
-    sorting: {
-      defaultState: {
-        sortingColumn: columnDefinitions[0],
-      },
-    },
-    pagination: {
-      pageSize: preferences.pageSize,
-    },
-    selection: {},
-  });
-
-  const headerCounter = filteredItemsCount === undefined ? `(${vms.length})` : `(${filteredItemsCount}/${vms.length})`;
+  const filtered = propertyFilterProps.query.tokens.length > 0 || (propertyFilterProps.query.tokenGroups?.length ?? 0) > 0;
+  const matchCount = filteredItemsCount ?? vms.length;
+  const createVm = () => router.push("/vms/create");
 
   return (
     <SpaceBetween size="m">
-      <GuestPowerConfirmation action={pendingPowerAction} guests={selectedItems} busy={actionLoading !== null} onDismiss={() => setPendingPowerAction(null)} onConfirm={() => { if (pendingPowerAction) void runPowerAction(pendingPowerAction); }} />
-      <Modal
-        visible={showDeleteConfirm}
-        onDismiss={() => { if (!actionLoading) handleCloseDelete(); }}
-        header={interpolate(t("vms.deleteInstancesHeader"), { count: selectedItems.length, suffix: selectedItems.length > 1 ? "s" : "" })}
-        footer={
-          <Box float="right">
-            <SpaceBetween size="xs" direction="horizontal">
-              <Button disabled={!!actionLoading} variant="link" onClick={handleCloseDelete}>{t("common.cancel")}</Button>
-               <Button
-                 variant="primary"
-                 loading={actionLoading === "delete"}
-                 disabled={deleteConfirmText !== deleteConfirmPhrase}
-                 onClick={() => void runDelete()}
-               >
-                 {t("common.delete")}
-               </Button>
-            </SpaceBetween>
-          </Box>
-        }
-      >
-        <SpaceBetween size="m">
-          <Alert type="warning">
-            {interpolate(t("vms.deleteWarning"), { suffix: selectedItems.length > 1 ? "s" : "" })}
-          </Alert>
-          <Box>
-            {selectedItems.map((vm) => (
-              <Box key={vm.vmid} variant="code" display="block" padding={{ vertical: "xxs" }}>
-                {vm.vmid} — {vm.name ?? t("vms.unnamed")}
-              </Box>
-            ))}
-          </Box>
-          <FormField
-            label={interpolate(t("vms.confirmDeletion"), { value: deleteConfirmPhrase })}
-          >
-            <Input
-              value={deleteConfirmText}
-              onChange={({ detail }) => setDeleteConfirmText(detail.value)}
-              placeholder={deleteConfirmPhrase}
-            />
-          </FormField>
-        </SpaceBetween>
-      </Modal>
-      {error ? (
-        <Alert type="error" header={t("vms.failedToLoad")}>
+      {error && (
+        <Alert
+          type="error"
+          header={t("vms.list.loadError")}
+          action={<Button onClick={() => void loadVms()} loading={refreshing}>{t("common.retry")}</Button>}
+        >
           {error}
         </Alert>
-      ) : null}
+      )}
       <Table
         {...collectionProps}
         items={items}
         selectedItems={selectedItems}
-        onSelectionChange={({ detail }) => { if (!actionLoading) setSelectedItems(detail.selectedItems); }}
-        isItemDisabled={() => actionLoading !== null}
+        onSelectionChange={(event) => { if (!busy) collectionProps.onSelectionChange?.(event); }}
+        isItemDisabled={() => busy}
         selectionType="multi"
         trackBy="vmid"
         columnDefinitions={columnDefinitions}
+        columnDisplay={preferences.contentDisplay}
         variant="full-page"
         stickyHeader
         stickyColumns={{ first: 1 }}
         resizableColumns
         enableKeyboardNavigation
         loading={loading}
-        loadingText={t("vms.loading")}
-        empty={filterProps.filteringText ? noMatchState : emptyState}
+        loadingText={t("vms.list.loading")}
         wrapLines={preferences.wrapLines}
         stripedRows={preferences.stripedRows}
         contentDensity={preferences.contentDensity}
-        columnDisplay={preferences.contentDisplay}
+        ariaLabels={{
+          allItemsSelectionLabel: () => t("vms.list.aria.selectAll"),
+          itemSelectionLabel: (_, item) => formatMessage(t("vms.list.aria.selectOne"), { name: guestLabel(item) }),
+          selectionGroupLabel: t("vms.list.aria.selectionGroup"),
+          tableLabel: t("vms.list.title"),
+        }}
+        renderAriaLive={({ firstIndex, lastIndex, totalItemsCount }) => formatMessage(t("vms.list.aria.live"), { first: firstIndex, last: lastIndex, total: totalItemsCount ?? vms.length })}
+        empty={filtered
+          ? <NoMatchState onClearFilter={() => actions.setPropertyFiltering({ tokens: [], operation: "and" })} />
+          : <EmptyState title={t("vms.list.emptyTitle")} description={t("vms.list.emptyDescription")} action={<Button onClick={createVm}>{t("vms.list.createVm")}</Button>} />}
         header={
           <Header
-            variant="h1"
-            description={t("vms.manageDescription")}
-            counter={headerCounter}
+            variant="awsui-h1-sticky"
+            counter={hasSelection ? `(${count}/${vms.length})` : `(${vms.length})`}
+            description={t("vms.list.description")}
+            info={<InfoLink helpId="vms.list" />}
             actions={
-              <SpaceBetween size="xs" direction="horizontal">
-                <Button loading={actionLoading === "start"} disabled={!canStart} onClick={() => requestPowerAction("start")}>
-                  {t("vms.start")}
+              <SpaceBetween direction="horizontal" size="xs">
+                <Button iconName="refresh" ariaLabel={t("vms.list.refresh")} loading={refreshing && !loading} disabled={busy} onClick={() => void loadVms()} />
+                <Button
+                  disabled={!canConnect}
+                  disabledReason={busy ? undefined : t("vms.list.reasons.connect")}
+                  onClick={() => { if (single) router.push(`/vms/${single.vmid}/console`); }}
+                >
+                  {t("vms.list.connect")}
                 </Button>
-                <Button loading={actionLoading === "shutdown"} disabled={!canStop} onClick={() => requestPowerAction("shutdown")}>
-                  {t("nodeDetail.shutdown")}
-                </Button>
-                <Button loading={actionLoading === "stop"} disabled={!canStop} onClick={() => requestPowerAction("stop")}>
-                  {t("vms.stop")}
-                </Button>
-                <Button loading={actionLoading === "reboot"} disabled={!canReboot} onClick={() => requestPowerAction("reboot")}>
-                  {t("vms.reboot")}
-                </Button>
-                <Button disabled={!canOpenConsole} onClick={() => router.push(`/vms/${selectedItems[0]?.vmid}/console`)}>
-                  {t("vms.console")}
-                </Button>
-                <Button loading={actionLoading === "delete"} disabled={!canDelete} onClick={handleOpenDelete}>
-                  {t("vms.delete")}
-                </Button>
-                <Button iconName="refresh" ariaLabel={t("common.refresh")} disabled={!!actionLoading} onClick={() => void loadVms()} />
-                <Button variant="primary" disabled={!!actionLoading} onClick={() => router.push("/vms/create")}>
-                  {t("vms.launchInstance")}
+                <ButtonDropdown
+                  items={powerItems}
+                  disabled={!hasSelection || busy}
+                  disabledReason={busy ? undefined : t("vms.list.reasons.none")}
+                  loading={busy && actionLoading !== "delete"}
+                  loadingText={t("vms.list.vmState")}
+                  onItemClick={({ detail }) => requestPowerAction(detail.id as GuestPowerAction)}
+                >
+                  {t("vms.list.vmState")}
+                </ButtonDropdown>
+                <ButtonDropdown
+                  items={actionItems}
+                  disabled={!hasSelection || busy}
+                  disabledReason={busy ? undefined : t("vms.list.reasons.none")}
+                  onItemClick={({ detail }) => onActionClick(detail.id)}
+                >
+                  {t("vms.list.actions")}
+                </ButtonDropdown>
+                <Button variant="primary" href="/vms/create" onFollow={(event) => { event.preventDefault(); createVm(); }}>
+                  {t("vms.list.createVm")}
                 </Button>
               </SpaceBetween>
             }
           >
-            {t("vms.virtualMachines")}
+            {t("vms.list.title")}
           </Header>
         }
         filter={
-          <TextFilter
-            {...filterProps}
-            filteringPlaceholder={t("vms.findPlaceholder")}
-            countText={`${filteredItemsCount ?? vms.length} ${t("common.matches")}`}
+          <PropertyFilter
+            {...propertyFilterProps}
+            filteringOptions={filteringOptions}
+            filteringPlaceholder={t("vms.list.filter.placeholder")}
+            filteringAriaLabel={t("vms.list.filter.placeholder")}
+            countText={formatMessage(t(matchCount === 1 ? "vms.list.filter.oneMatch" : "vms.list.filter.matches"), { count: matchCount })}
+            expandToViewport
           />
         }
         pagination={<Pagination {...paginationProps} />}
         preferences={
           <CollectionPreferences
-            title={t("common.preferences")}
-            confirmLabel={t("common.confirm")}
-            cancelLabel={t("common.cancel")}
             preferences={preferences}
-            onConfirm={({ detail }) =>
-              setPreferences((current) => ({
-                pageSize: detail.pageSize ?? current.pageSize,
-                wrapLines: detail.wrapLines ?? current.wrapLines,
-                stripedRows: detail.stripedRows ?? current.stripedRows,
-                contentDensity: detail.contentDensity ?? current.contentDensity,
-                contentDisplay: detail.contentDisplay ?? current.contentDisplay,
-              }))
-            }
+            onConfirm={({ detail }) => savePreferences({
+              pageSize: detail.pageSize ?? preferences.pageSize,
+              wrapLines: detail.wrapLines ?? preferences.wrapLines,
+              stripedRows: detail.stripedRows ?? preferences.stripedRows,
+              contentDensity: detail.contentDensity ?? preferences.contentDensity,
+              contentDisplay: detail.contentDisplay ?? preferences.contentDisplay,
+            })}
             pageSizePreference={{
-              title: t("common.pageSize"),
-              options: [
-                { value: 10, label: `10 ${t("vms.instancesLabel")}` },
-                { value: 20, label: `20 ${t("vms.instancesLabel")}` },
-                { value: 50, label: `50 ${t("vms.instancesLabel")}` },
-              ],
+              options: PAGE_SIZE_OPTIONS.map((value) => ({ value, label: formatMessage(t("vms.list.preferences.pageSizeOption"), { count: value }) })),
             }}
-            wrapLinesPreference={{
-              label: t("common.wrapLines"),
-              description: t("settings.tableDensityDescription"),
-            }}
-            stripedRowsPreference={{
-              label: t("common.stripedRows"),
-              description: t("common.stripedRows"),
-            }}
-            contentDensityPreference={{
-              label: t("common.contentDensity"),
-              description: t("settings.tableDensityDescription"),
-            }}
-            contentDisplayPreference={{
-              title: t("common.columnPreferences"),
-              options: [
-                { id: "vmid", label: t("vms.vmid") },
-                { id: "name", label: t("common.name") },
-                { id: "node", label: t("vms.node") },
-                { id: "status", label: t("common.status") },
-                { id: "cpu", label: t("common.cpuPercent") },
-                { id: "memory", label: t("vms.memory") },
-                { id: "disk", label: t("common.disk") },
-                { id: "uptime", label: t("vms.uptime") },
-              ],
-            }}
+            wrapLinesPreference={{}}
+            stripedRowsPreference={{}}
+            contentDensityPreference={{}}
+            contentDisplayPreference={{ options: contentDisplayOptions }}
           />
         }
       />
+      <GuestPowerConfirmation
+        action={pendingPowerAction}
+        guests={selectedItems}
+        busy={busy}
+        onDismiss={() => setPendingPowerAction(null)}
+        onConfirm={() => { if (pendingPowerAction) void runPowerAction(pendingPowerAction); }}
+      />
+      {deleteVisible && (
+        <DeleteModal
+          visible
+          header={count === 1 ? t("vms.list.delete.headerOne") : formatMessage(t("vms.list.delete.headerMany"), { count })}
+          resourceNames={selectedItems.map(guestLabel)}
+          consequences={t("vms.list.delete.consequences")}
+          requireConfirmation
+          loading={actionLoading === "delete"}
+          onDismiss={() => setDeleteVisible(false)}
+          onConfirm={() => void runDelete()}
+        />
+      )}
+      {dialog?.kind === "clone" && <CloneVmModal vm={dialog.vm} onDismiss={closeDialog} onSubmitted={dialogSubmitted} />}
+      {dialog?.kind === "migrate" && <MigrateVmModal vm={dialog.vm} onDismiss={closeDialog} onSubmitted={dialogSubmitted} />}
+      {dialog?.kind === "template" && <ConvertTemplateModal vm={dialog.vm} onDismiss={closeDialog} onSubmitted={dialogSubmitted} />}
     </SpaceBetween>
   );
 }

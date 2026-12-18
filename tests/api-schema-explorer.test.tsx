@@ -4,7 +4,13 @@ import ApiExplorerPage from '@/app/api-explorer/page';
 import type { ApiOperation } from '@/app/lib/proxmox-api-schema';
 
 const trackTask = vi.hoisted(() => vi.fn());
-vi.mock('@/app/lib/use-translation', () => ({ useTranslation: () => ({ language: 'en' }) }));
+vi.mock('@/app/lib/use-translation', async () => {
+  // Resolve keys against the real English strings so assertions read like the UI.
+  const { translations } = await import('@/app/lib/translations');
+  const lookup = (key: string) => key.split('.').reduce<unknown>((node, part) => node && typeof node === 'object' ? (node as Record<string, unknown>)[part] : undefined, translations.en);
+  const t = (key: string) => { const value = lookup(key); return typeof value === 'string' ? value : key; };
+  return { useTranslation: () => ({ language: 'en', t }) };
+});
 vi.mock('@/app/components/notifications', () => ({ useNotifications: () => ({ trackTask }) }));
 const createRole: ApiOperation = { id: 'POST /access/roles', method: 'POST', path: '/access/roles', description: 'Create a role.', parameters: { properties: { roleid: { type: 'string' }, privs: { type: 'string', optional: 1 } } }, permissions: {}, returns: {} };
 const version: ApiOperation = { id: 'GET /version', method: 'GET', path: '/version', description: 'Read version.', parameters: { properties: {} }, permissions: {}, returns: {} };

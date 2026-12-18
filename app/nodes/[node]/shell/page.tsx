@@ -9,9 +9,10 @@ import Container from "@cloudscape-design/components/container";
 import Header from "@cloudscape-design/components/header";
 import SegmentedControl from "@cloudscape-design/components/segmented-control";
 import SpaceBetween from "@cloudscape-design/components/space-between";
-import Spinner from "@cloudscape-design/components/spinner";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
 import ConsoleViewer from "@/app/components/console-viewer";
+import { formatMessage } from "@/app/components/collection-states";
+import { InfoLink, usePageHelp } from "@/app/components/page-meta";
 import type { ConsoleMode, ConsoleSession } from "@/app/lib/console-session";
 import { useTranslation } from "@/app/lib/use-translation";
 import { apiFetch } from "@/app/lib/api-client";
@@ -23,6 +24,7 @@ export default function NodeShellPage() {
   const { t } = useTranslation();
   const translation = useRef(t);
   useEffect(() => { translation.current = t; }, [t]);
+  usePageHelp("nodes.shell");
   const params = useParams<{ node: string }>();
   const router = useRouter();
   const [status, setStatus] = useState<ConnectionStatus>("idle");
@@ -38,10 +40,10 @@ export default function NodeShellPage() {
     if (clean) {
       setStatus("disconnected");
     } else {
-      setError(reason ?? t("console.connectionLost"));
+      setError(reason ?? translation.current("console.connectionLost"));
       setStatus("error");
     }
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     if (!node) return;
@@ -99,7 +101,7 @@ export default function NodeShellPage() {
   const statusType = status === "connected"
     ? ("success" as const)
     : status === "connecting"
-      ? ("in-progress" as const)
+      ? ("loading" as const)
       : status === "error"
         ? ("error" as const)
         : ("stopped" as const);
@@ -109,45 +111,53 @@ export default function NodeShellPage() {
     : status === "connecting"
       ? t("console.connecting")
       : status === "error"
-        ? t("common.error")
+        ? t("nodes.shellPage.connectionFailed")
         : t("console.disconnected");
 
   return (
-    <SpaceBetween size="m">
-      {Boolean(error) && <Alert type="error" header={t("console.consoleError")}>{error}</Alert>}
+    <SpaceBetween size="l">
       <Header
         variant="h1"
+        description={<StatusIndicator type={statusType}>{statusLabel}</StatusIndicator>}
+        info={<InfoLink helpId="nodes.shell" />}
         actions={
-          <SpaceBetween size="xs" direction="horizontal">
+          <SpaceBetween size="xs" direction="horizontal" alignItems="center">
             <SegmentedControl
               selectedId={mode}
               onChange={({ detail }) => setMode(detail.selectedId as ConsoleMode)}
               options={[
-                { id: "novnc", text: "noVNC" },
-                { id: "xterm", text: "xterm.js" },
+                { id: "xterm", text: t("nodes.shellPage.xterm") },
+                { id: "novnc", text: t("nodes.shellPage.novnc") },
               ]}
               label={t("console.viewer")}
             />
-            <StatusIndicator type={statusType}>{statusLabel}</StatusIndicator>
-            <Button disabled={status === "connecting"} onClick={() => setAttempt((n) => n + 1)}>{t("console.reconnect")}</Button>
-            <Button onClick={() => router.push(`/nodes/${node}`)}>{t("common.back")}</Button>
+            <Button iconName="refresh" disabled={status === "connecting"} onClick={() => setAttempt((n) => n + 1)}>{t("console.reconnect")}</Button>
+            <Button onClick={() => router.push(`/nodes/${encodeURIComponent(node)}`)}>{t("nodes.shellPage.viewNode")}</Button>
           </SpaceBetween>
         }
       >
-        {node} — {t("nodeDetail.shell")}
+        {formatMessage(t("nodes.shellPage.title"), { node })}
       </Header>
-      <Container>
-        {status === "connecting" && !session && (
-          <Box textAlign="center" padding="l"><Spinner size="large" /></Box>
-        )}
-        {session?.mode === mode && (
+      {error ? (
+        <Alert type="error" header={t("console.consoleError")}>
+          {error}
+        </Alert>
+      ) : null}
+      {session?.mode === mode ? (
+        <Container disableContentPaddings>
           <ConsoleViewer
             session={session}
             onConnect={handleConnect}
             onDisconnect={handleDisconnect}
           />
-        )}
-      </Container>
+        </Container>
+      ) : status === "connecting" ? (
+        <Container>
+          <Box textAlign="center" padding="xxl">
+            <StatusIndicator type="loading">{t("nodes.shellPage.opening")}</StatusIndicator>
+          </Box>
+        </Container>
+      ) : null}
     </SpaceBetween>
   );
 }

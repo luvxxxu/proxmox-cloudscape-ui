@@ -4,7 +4,8 @@ import { PVE_SESSION_COOKIE, parsePveSession } from '@/app/lib/pve-session';
 
 export function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
-  const publicRoute = pathname === '/login' || pathname.startsWith('/api/auth/') || pathname === '/api/health';
+  // The login page shows the product logo (and the browser loads it as the favicon) before sign-in.
+  const publicRoute = pathname === '/login' || pathname === '/logo.svg' || pathname.startsWith('/api/auth/') || pathname === '/api/health';
   if (!publicRoute && !parsePveSession(request.cookies.get(PVE_SESSION_COOKIE)?.value)) {
     if (pathname.startsWith('/api/')) return NextResponse.json({ error: 'Authentication required' }, { status: 401, headers: { 'Cache-Control': 'no-store' } });
     const loginUrl = new URL('/login', process.env.APP_ORIGIN || request.url);

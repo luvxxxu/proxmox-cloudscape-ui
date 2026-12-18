@@ -3,19 +3,25 @@
 import { requestResource } from "@/app/lib/resource-request";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import Alert from "@cloudscape-design/components/alert";
 import Box from "@cloudscape-design/components/box";
 import Button from "@cloudscape-design/components/button";
 import Container from "@cloudscape-design/components/container";
-import Flashbar, { type FlashbarProps } from "@cloudscape-design/components/flashbar";
+import ExpandableSection from "@cloudscape-design/components/expandable-section";
+import FileUpload from "@cloudscape-design/components/file-upload";
+import Form from "@cloudscape-design/components/form";
 import FormField from "@cloudscape-design/components/form-field";
 import Header from "@cloudscape-design/components/header";
+import Input from "@cloudscape-design/components/input";
 import ProgressBar from "@cloudscape-design/components/progress-bar";
 import Select, { type SelectProps } from "@cloudscape-design/components/select";
 import SpaceBetween from "@cloudscape-design/components/space-between";
+import { formatMessage } from "@/app/components/collection-states";
+import { useNotifications } from "@/app/components/notifications";
+import { InfoLink, usePageHelp } from "@/app/components/page-meta";
 import { useTranslation } from "@/app/lib/use-translation";
-import { createStorageUploadForm, isStorageActive, resourceErrorMessage } from "@/app/lib/resource-api";
-import FileUpload from "@cloudscape-design/components/file-upload";
+import { createStorageUploadForm, formatResourceBytes, isStorageActive, resourceErrorMessage } from "@/app/lib/resource-api";
 
 interface NodeSummary {
   node: string;
@@ -28,6 +34,11 @@ interface StorageSummary {
   active?: number;
   enabled?: number;
 }
+
+type FieldErrors = Partial<Record<"node" | "contentType" | "storage" | "file" | "checksum", string>>;
+
+/** Proxmox VE upload checksum algorithms and the length of their hexadecimal digests. */
+const CHECKSUM_ALGORITHMS: Record<string, number> = { md5: 32, sha1: 40, sha224: 56, sha256: 64, sha384: 96, sha512: 128 };
 
 function optionValue(option: SelectProps.Option | null) {
   return typeof option?.value === "string" ? option.value : "";
@@ -45,12 +56,35 @@ function parseUploadError(status: number, responseText: string) {
   }
 }
 
+/**
+ * Add the optional checksum fields before the file part, in the order the Proxmox VE upload
+ * handler expects (fields first, then the file). Without a checksum the form is sent unchanged.
+ */
+function withChecksum(form: FormData, algorithm: string, checksum: string): FormData {
+  const next = new FormData();
+  for (const [key, value] of form.entries()) {
+    if (key === "filename") {
+      next.append("checksum-algorithm", algorithm);
+      next.append("checksum", checksum);
+    }
+    if (typeof value === "string") next.append(key, value);
+    else next.append(key, value, value.name);
+  }
+  return next;
+}
+
 export default function StorageUploadPage() {
   const { t } = useTranslation();
+  const router = useRouter();
+  const { addSuccess } = useNotifications();
+  usePageHelp("storage.upload");
+
   const [loadingNodes, setLoadingNodes] = useState(true);
   const [loadingStorages, setLoadingStorages] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [errors, setErrors] = useState<FieldErrors>({});
   const [progress, setProgress] = useState(0);
   const [nodeOptions, setNodeOptions] = useState<ReadonlyArray<SelectProps.Option>>([]);
   const [storageOptions, setStorageOptions] = useState<StorageSummary[]>([]);
@@ -58,15 +92,26 @@ export default function StorageUploadPage() {
   const [storageSelection, setSelectedStorage] = useState<SelectProps.Option | null>(null);
   const [selectedContentType, setSelectedContentType] = useState<SelectProps.Option | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [flashbarItems, setFlashbarItems] = useState<FlashbarProps.MessageDefinition[]>([]);
+  const [checksumAlgorithm, setChecksumAlgorithm] = useState<SelectProps.Option | null>(null);
+  const [checksum, setChecksum] = useState("");
 
   const contentTypeOptions = useMemo(
     () => [
-      { label: t("storage.isoImage"), value: "iso" },
-      { label: t("storage.containerTemplate"), value: "vztmpl" },
+      { label: t("storage.isoImage"), value: "iso", description: t("storage.uploadPage.isoDescription") },
+      { label: t("storage.containerTemplate"), value: "vztmpl", description: t("storage.uploadPage.templateDescription") },
     ],
     [t],
   );
+
+  const checksumOptions = useMemo<SelectProps.Option[]>(
+    () => [
+      { label: t("storage.uploadPage.noChecksum"), value: "" },
+      ...Object.keys(CHECKSUM_ALGORITHMS).map((algorithm) => ({ label: algorithm.toUpperCase().replace("SHA", "SHA-"), value: algorithm })),
+    ],
+    [t],
+  );
+
+  const clearError = (key: keyof FieldErrors) => setErrors((current) => (current[key] ? { ...current, [key]: undefined } : current));
 
   const loadNodes = useCallback(async () => {
     try {
@@ -77,9 +122,9 @@ export default function StorageUploadPage() {
         .map((node) => ({ label: node.node, value: node.node }));
 
       setNodeOptions(options);
-      setError(null);
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : t("storage.uploadFailed"));
+      setLoadError(null);
+    } catch (error) {
+      setLoadError(error instanceof Error ? error.message : t("storage.uploadFailed"));
     } finally {
       setLoadingNodes(false);
     }
@@ -119,12 +164,12 @@ export default function StorageUploadPage() {
 
           return supportedStorages.some((storage) => storage.storage === current.value) ? current : null;
         });
-        setError(null);
-      } catch (loadError) {
+        setLoadError(null);
+      } catch (error) {
         if (!cancelled) {
           setStorageOptions([]);
           setSelectedStorage(null);
-          setError(loadError instanceof Error ? loadError.message : t("storage.uploadFailed"));
+          setLoadError(error instanceof Error ? error.message : t("storage.uploadFailed"));
         }
       } finally {
         if (!cancelled) {
@@ -156,16 +201,31 @@ export default function StorageUploadPage() {
   }, [selectedContentType, storageOptions]);
 
   const selectedStorage = filteredStorageOptions.find((option) => option.value === storageSelection?.value) ?? null;
+  const algorithm = optionValue(checksumAlgorithm);
 
-  const canSubmit =
-    !uploading &&
-    Boolean(optionValue(selectedNode)) &&
-    Boolean(optionValue(selectedStorage)) &&
-    Boolean(optionValue(selectedContentType)) &&
-    selectedFile !== null;
+  const validate = (): FieldErrors => {
+    const next: FieldErrors = {};
+    if (!optionValue(selectedNode)) next.node = t("storage.uploadPage.nodeRequired");
+    if (!optionValue(selectedContentType)) next.contentType = t("storage.uploadPage.contentTypeRequired");
+    if (!optionValue(selectedStorage)) next.storage = t("storage.uploadPage.storageRequired");
+    if (!selectedFile) next.file = t("storage.uploadPage.fileRequired");
+    else if (!selectedFile.size) next.file = t("storage.uploadPage.fileEmpty");
+    if (algorithm) {
+      const value = checksum.trim();
+      if (!value) next.checksum = t("storage.uploadPage.checksumRequired");
+      else if (!/^[0-9a-f]+$/i.test(value) || value.length !== CHECKSUM_ALGORITHMS[algorithm]) {
+        next.checksum = formatMessage(t("storage.uploadPage.checksumInvalid"), { length: CHECKSUM_ALGORITHMS[algorithm] ?? 0 });
+      }
+    }
+    return next;
+  };
 
-  const handleUpload = useCallback(async () => {
-    if (!canSubmit || !selectedFile) {
+  const handleUpload = async () => {
+    if (uploading) return;
+    const nextErrors = validate();
+    setErrors(nextErrors);
+    setUploadError(null);
+    if (Object.values(nextErrors).some(Boolean) || !selectedFile) {
       return;
     }
 
@@ -174,11 +234,10 @@ export default function StorageUploadPage() {
     const contentType = optionValue(selectedContentType);
 
     try {
-      const formData = createStorageUploadForm(selectedFile, contentType);
+      const baseForm = createStorageUploadForm(selectedFile, contentType);
+      const formData = algorithm ? withChecksum(baseForm, algorithm, checksum.trim().toLowerCase()) : baseForm;
       setUploading(true);
       setProgress(0);
-      setError(null);
-      setFlashbarItems([]);
 
       await new Promise<void>((resolve, reject) => {
         const request = new XMLHttpRequest();
@@ -217,96 +276,153 @@ export default function StorageUploadPage() {
         request.send(formData);
       });
 
-      setFlashbarItems([
-        {
-          id: "storage-upload-success",
-          type: "success",
-          dismissible: true,
-          content: t("storage.uploadedSuccessfully")
-            .replace("{name}", selectedFile.name)
-            .replace("{storage}", storage),
-        },
-      ]);
+      addSuccess(formatMessage(t("storage.uploadedSuccessfully"), { name: selectedFile.name, storage }));
       setSelectedFile(null);
       setProgress(0);
-    } catch (uploadError) {
-      setError(uploadError instanceof Error ? uploadError.message : t("storage.uploadFailed"));
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : t("storage.uploadFailed"));
     } finally {
       setUploading(false);
     }
-  }, [canSubmit, selectedContentType, selectedFile, selectedNode, selectedStorage, t]);
+  };
+
+  const fileAccept = optionValue(selectedContentType) === "iso" ? ".iso,.img" : ".tar.gz,.tar.xz,.tar.zst,.tar.lzo";
 
   return (
-    <SpaceBetween size="l">
-      <Header variant="h1">{t("storage.uploadIsoTemplate")}</Header>
-      {flashbarItems.length > 0 ? <Flashbar items={flashbarItems.map((item) => ({ ...item, onDismiss: item.onDismiss ?? (() => setFlashbarItems((current) => current.filter((entry) => entry.id !== item.id))) }))} /> : null}
-      {error ? (
-        <Alert type="error" header={t("storage.uploadFailed")}>
-          {error}
-        </Alert>
-      ) : null}
-      <Container>
+    <form onSubmit={(event) => { event.preventDefault(); void handleUpload(); }}>
+      <Form
+        header={
+          <Header variant="h1" description={t("storage.uploadPage.description")} info={<InfoLink helpId="storage.upload" />}>
+            {t("nav.uploadIsoTemplate")}
+          </Header>
+        }
+        actions={
+          <SpaceBetween direction="horizontal" size="xs">
+            <Button formAction="none" variant="link" disabled={uploading} onClick={() => router.push("/storage")}>{t("common.cancel")}</Button>
+            <Button variant="primary" loading={uploading}>{t("storage.uploadPage.submit")}</Button>
+          </SpaceBetween>
+        }
+        errorText={uploadError ? `${t("storage.uploadFailed")}: ${uploadError}` : undefined}
+        errorIconAriaLabel={t("common.error")}
+      >
         <SpaceBetween size="l">
-          <FormField label={t("storage.node")}>
-            <Select
-              selectedOption={selectedNode}
-              onChange={({ detail }) => { setSelectedNode(detail.selectedOption); setStorageOptions([]); setSelectedStorage(null); }}
-              options={nodeOptions}
-              placeholder={t("storage.selectNode")}
-              statusType={loadingNodes ? "loading" : "finished"}
-              loadingText={t("storage.loadingNodes")}
-              disabled={uploading}
-              empty={t("storage.noOnlineNodes")}
-            />
-          </FormField>
+          {loadError ? (
+            <Alert
+              type="error"
+              header={t("storage.uploadPage.loadFailed")}
+              action={<Button formAction="none" onClick={() => void loadNodes()}>{t("common.retry")}</Button>}
+            >
+              {loadError}
+            </Alert>
+          ) : null}
 
-          <FormField label={t("storage.storage")}>
-            <Select
-              selectedOption={selectedStorage}
-              onChange={({ detail }) => setSelectedStorage(detail.selectedOption)}
-              options={filteredStorageOptions}
-              placeholder={optionValue(selectedNode) ? t("storage.selectStorage") : t("storage.selectNodeFirst")}
-              statusType={loadingStorages ? "loading" : "finished"}
-              loadingText={t("storage.loadingStorageSelect")}
-              disabled={!optionValue(selectedNode) || uploading}
-              empty={t("storage.noMatchingStorage")}
-            />
-          </FormField>
+          <Container header={<Header variant="h2" description={t("storage.uploadPage.destinationDescription")}>{t("storage.uploadPage.destination")}</Header>}>
+            <SpaceBetween size="l">
+              <FormField label={t("storage.node")} errorText={errors.node}>
+                <Select
+                  selectedOption={selectedNode}
+                  onChange={({ detail }) => { setSelectedNode(detail.selectedOption); setStorageOptions([]); setSelectedStorage(null); clearError("node"); }}
+                  options={nodeOptions}
+                  placeholder={t("storage.selectNode")}
+                  statusType={loadingNodes ? "loading" : "finished"}
+                  loadingText={t("storage.loadingNodes")}
+                  disabled={uploading}
+                  empty={t("storage.noOnlineNodes")}
+                />
+              </FormField>
 
-          <FormField label={t("storage.contentType")}>
-            <Select
-              selectedOption={selectedContentType}
-              onChange={({ detail }) => setSelectedContentType(detail.selectedOption)}
-              options={contentTypeOptions}
-              placeholder={t("storage.selectContentType")}
-              disabled={uploading}
-            />
-          </FormField>
+              <FormField label={t("storage.contentType")} errorText={errors.contentType}>
+                <Select
+                  selectedOption={selectedContentType}
+                  onChange={({ detail }) => { setSelectedContentType(detail.selectedOption); clearError("contentType"); }}
+                  options={contentTypeOptions}
+                  placeholder={t("storage.selectContentType")}
+                  disabled={uploading}
+                />
+              </FormField>
 
-          <FormField label={t("storage.file")}>
-            {uploading ? <Box>{selectedFile?.name}</Box> : <FileUpload
-              value={selectedFile ? [selectedFile] : []}
-              onChange={({ detail }) => setSelectedFile(detail.value[0] ?? null)}
-              accept={optionValue(selectedContentType) === "iso" ? ".iso,.img" : ".tar.gz,.tar.xz,.tar.zst,.tar.lzo"}
-              showFileSize
-              i18nStrings={{
-                uploadButtonText: () => t("storage.file"),
-                dropzoneText: () => t("storage.file"),
-                removeFileAriaLabel: () => t("common.delete"),
-                errorIconAriaLabel: t("common.error"),
-              }}
-            />}
-          </FormField>
+              <FormField label={t("storage.storage")} description={t("storage.uploadPage.storageDescription")} errorText={errors.storage}>
+                <Select
+                  selectedOption={selectedStorage}
+                  onChange={({ detail }) => { setSelectedStorage(detail.selectedOption); clearError("storage"); }}
+                  options={filteredStorageOptions}
+                  placeholder={optionValue(selectedNode) ? t("storage.selectStorage") : t("storage.selectNodeFirst")}
+                  statusType={loadingStorages ? "loading" : "finished"}
+                  loadingText={t("storage.loadingStorageSelect")}
+                  disabled={!optionValue(selectedNode) || uploading}
+                  empty={t("storage.noMatchingStorage")}
+                />
+              </FormField>
+            </SpaceBetween>
+          </Container>
 
-          {uploading ? <ProgressBar value={progress} label={t("storage.uploadProgress")} /> : null}
+          <Container header={<Header variant="h2">{t("storage.file")}</Header>}>
+            <FormField
+              label={t("storage.uploadPage.fileLabel")}
+              description={t("storage.uploadPage.fileDescription")}
+              errorText={errors.file}
+            >
+              {uploading ? <Box>{selectedFile?.name}</Box> : (
+                <FileUpload
+                  value={selectedFile ? [selectedFile] : []}
+                  onChange={({ detail }) => { setSelectedFile(detail.value[0] ?? null); clearError("file"); }}
+                  accept={fileAccept}
+                  showFileSize
+                  showFileLastModified
+                  constraintText={optionValue(selectedContentType) === "iso" ? t("storage.uploadPage.isoConstraint") : optionValue(selectedContentType) === "vztmpl" ? t("storage.uploadPage.templateConstraint") : t("storage.uploadPage.anyConstraint")}
+                  i18nStrings={{
+                    uploadButtonText: () => t("storage.uploadPage.chooseFile"),
+                    dropzoneText: () => t("storage.uploadPage.dropFile"),
+                    removeFileAriaLabel: (_, fileName) => formatMessage(t("storage.uploadPage.removeFile"), { name: fileName }),
+                    errorIconAriaLabel: t("common.error"),
+                    warningIconAriaLabel: t("storage.uploadPage.warning"),
+                    formatFileSize: (bytes) => formatResourceBytes(bytes),
+                    formatFileLastModified: (date) => date.toLocaleString(),
+                  }}
+                />
+              )}
+            </FormField>
+          </Container>
 
-          <Box>
-            <Button variant="primary" onClick={() => void handleUpload()} disabled={!canSubmit} loading={uploading}>
-              {t("storage.upload")}
-            </Button>
-          </Box>
+          <ExpandableSection variant="container" headerText={t("storage.uploadPage.additionalSettings")} headerDescription={t("storage.uploadPage.additionalSettingsDescription")}>
+            <SpaceBetween size="l">
+              <FormField
+                label={t("storage.uploadPage.checksumAlgorithm")}
+                info={<InfoLink helpId="storage.upload.checksum" />}
+                description={t("storage.uploadPage.checksumAlgorithmDescription")}
+              >
+                <Select
+                  selectedOption={checksumAlgorithm ?? checksumOptions[0]}
+                  options={checksumOptions}
+                  disabled={uploading}
+                  onChange={({ detail }) => { setChecksumAlgorithm(detail.selectedOption); clearError("checksum"); }}
+                />
+              </FormField>
+              {algorithm ? (
+                <FormField label={t("storage.uploadPage.checksum")} description={t("storage.uploadPage.checksumDescription")} errorText={errors.checksum}>
+                  <Input
+                    value={checksum}
+                    disabled={uploading}
+                    placeholder={t("storage.uploadPage.checksumPlaceholder")}
+                    onChange={({ detail }) => { setChecksum(detail.value); clearError("checksum"); }}
+                  />
+                </FormField>
+              ) : null}
+            </SpaceBetween>
+          </ExpandableSection>
+
+          {uploading ? (
+            <Container header={<Header variant="h2">{t("storage.uploadProgress")}</Header>}>
+              <ProgressBar
+                value={progress}
+                label={selectedFile?.name}
+                description={formatMessage(t("storage.uploadPage.progressDescription"), { storage: optionValue(selectedStorage), node: optionValue(selectedNode) })}
+                additionalInfo={selectedFile ? formatMessage(t("storage.usageOf"), { used: formatResourceBytes(Math.round(selectedFile.size * progress / 100)), total: formatResourceBytes(selectedFile.size) }) : undefined}
+              />
+            </Container>
+          ) : null}
         </SpaceBetween>
-      </Container>
-    </SpaceBetween>
+      </Form>
+    </form>
   );
 }

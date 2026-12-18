@@ -20,7 +20,7 @@ interface Settings {
 }
 
 const DEFAULT_SETTINGS: Settings = {
-  theme: "dark",
+  theme: "light",
   language: "en",
   tableDensity: "comfortable",
   refreshInterval: 30,

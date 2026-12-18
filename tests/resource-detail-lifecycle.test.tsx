@@ -45,17 +45,17 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 describe("resource detail identity and request lifecycle", () => {
   it("clears node tab data and open editors when navigating to another node", async () => {
     const view = render(<NodeDetailPage />);
-    await screen.findByRole("tab", { name: "DNS" });
-    fireEvent.click(screen.getByRole("tab", { name: "DNS" }));
+    await screen.findByRole("tab", { name: "System" });
+    fireEvent.click(screen.getByRole("tab", { name: "System" }));
     await screen.findByText("alpha.example.com");
     fireEvent.click(screen.getByRole("button", { name: "Edit DNS" }));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     routeNode = "beta";
     view.rerender(<NodeDetailPage />);
-    await screen.findByRole("tab", { name: "DNS" });
+    await screen.findByRole("tab", { name: "System" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByText("alpha.example.com")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "DNS" }));
+    fireEvent.click(screen.getByRole("tab", { name: "System" }));
     await screen.findByText("beta.example.com");
     expect(requestMock.mock.calls.filter(([path]) => path === "/api/proxmox/nodes/beta/dns")).toHaveLength(1);
   });
@@ -68,7 +68,7 @@ describe("resource detail identity and request lifecycle", () => {
     await waitFor(() => expect(requestMock).toHaveBeenCalled());
     const firstSignal = requestMock.mock.calls[0][1].signal as AbortSignal;
     act(() => window.dispatchEvent(new CustomEvent("proxmox-task-finished")));
-    await screen.findByRole("tab", { name: "DNS" });
+    await screen.findByRole("tab", { name: "System" });
     fireEvent.click(screen.getByRole("tab", { name: "System" }));
     await screen.findByText("kernel-alpha");
     expect(firstSignal.aborted).toBe(true);
@@ -81,7 +81,7 @@ describe("resource detail identity and request lifecycle", () => {
     const options = deferred<unknown>();
     requestMock.mockImplementation(async (path: string) => path.endsWith("/firewall/options") ? options.promise : response(path));
     render(<NodeDetailPage />);
-    await screen.findByRole("tab", { name: "DNS" });
+    await screen.findByRole("tab", { name: "System" });
     fireEvent.click(screen.getByRole("tab", { name: "Firewall" }));
     await waitFor(() => expect(requestMock.mock.calls.some(([path]) => path.endsWith("/firewall/log?limit=50"))).toBe(true));
     expect(requestMock.mock.calls.filter(([path]) => path.endsWith("/firewall/options"))).toHaveLength(1);
@@ -95,7 +95,7 @@ describe("resource detail identity and request lifecycle", () => {
       return response(path);
     });
     render(<NodeDetailPage />);
-    await screen.findByRole("tab", { name: "DNS" });
+    await screen.findByRole("tab", { name: "System" });
     fireEvent.click(screen.getByRole("tab", { name: "Firewall" }));
     await screen.findByText("Rules access denied");
     await waitFor(() => expect(requestMock.mock.calls.some(([path]) => path.endsWith("/firewall/log?limit=50"))).toBe(true));
@@ -107,13 +107,14 @@ describe("resource detail identity and request lifecycle", () => {
     const wipe = deferred<unknown>();
     requestMock.mockImplementation(async (path: string, init?: RequestInit) => init?.method === "PUT" ? wipe.promise : response(path));
     render(<NodeDetailPage />);
-    await screen.findByRole("tab", { name: "DNS" });
-    fireEvent.click(screen.getByRole("tab", { name: "Disks" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Wipe disk" }));
+    await screen.findByRole("tab", { name: "System" });
+    fireEvent.click(screen.getByRole("tab", { name: "Disks and hardware" }));
+    fireEvent.click(await screen.findByRole("radio", { name: "/dev/sdz" }));
+    fireEvent.click(screen.getByRole("button", { name: "Wipe disk" }));
     const dialog = within(screen.getByRole("dialog"));
-    expect(dialog.getByRole("button", { name: "Confirm" })).toBeDisabled();
+    expect(dialog.getByRole("button", { name: "Wipe" })).toBeDisabled();
     fireEvent.change(dialog.getByLabelText("Confirm disk path"), { target: { value: "/dev/sdz" } });
-    fireEvent.click(dialog.getByRole("button", { name: "Confirm" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Wipe" }));
     await waitFor(() => expect(requestMock.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
     expect(dialog.getByRole("button", { name: "Cancel" })).toBeDisabled();
     await act(async () => wipe.reject(new Error("Disk is in use")));

@@ -9,9 +9,10 @@ import Container from "@cloudscape-design/components/container";
 import Header from "@cloudscape-design/components/header";
 import SegmentedControl from "@cloudscape-design/components/segmented-control";
 import SpaceBetween from "@cloudscape-design/components/space-between";
-import Spinner from "@cloudscape-design/components/spinner";
 import StatusIndicator from "@cloudscape-design/components/status-indicator";
+import { formatMessage } from "@/app/components/collection-states";
 import ConsoleViewer from "@/app/components/console-viewer";
+import { InfoLink, usePageBreadcrumbs, usePageHelp } from "@/app/components/page-meta";
 import type { ConsoleMode, ConsoleSession } from "@/app/lib/console-session";
 import { useTranslation } from "@/app/lib/use-translation";
 import { apiFetch } from "@/app/lib/api-client";
@@ -36,11 +37,12 @@ async function fetchJson<T>(path: string, errorMessage: string, signal: AbortSig
 
 export default function ContainerConsolePage() {
   const { t } = useTranslation();
+  // The connection must survive a language change, so the effect reads translations through a ref.
   const translation = useRef(t);
   useEffect(() => { translation.current = t; }, [t]);
   const params = useParams<{ ctid: string }>();
   const router = useRouter();
-  const [containerName, setContainerName] = useState<string | null>(null);
+  const [target, setTarget] = useState<{ name: string | null; node: string } | null>(null);
   const [status, setStatus] = useState<ConnectionStatus>("idle");
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -48,19 +50,20 @@ export default function ContainerConsolePage() {
   const [session, setSession] = useState<ConsoleSession | null>(null);
 
   const vmid = useMemo(() => Number(params.ctid), [params.ctid]);
+  const validId = Number.isSafeInteger(vmid) && vmid >= 100 && vmid <= 999999999;
 
   const handleConnect = useCallback(() => setStatus("connected"), []);
   const handleDisconnect = useCallback((clean: boolean, reason?: string) => {
     if (clean) {
       setStatus("disconnected");
     } else {
-      setError(reason ?? t("console.connectionLost"));
+      setError(reason ?? t("containerDetail.console.connectionLost"));
       setStatus("error");
     }
   }, [t]);
 
   useEffect(() => {
-    if (!Number.isSafeInteger(vmid) || vmid < 100 || vmid > 999999999) return;
+    if (!validId) return;
 
     let cancelled = false;
     const controller = new AbortController();
@@ -74,18 +77,17 @@ export default function ContainerConsolePage() {
       try {
         const resources = await fetchJson<ClusterContainerResource[]>(
           "/api/proxmox/cluster/resources?type=vm",
-          translation.current("containers.failedRequest"),
+          translation.current("containerDetail.console.failed"),
           controller.signal,
         );
 
         const resource = (resources ?? []).find(
           (r) => r.type === "lxc" && r.vmid === vmid && r.node,
         );
-        if (!resource?.node) throw new Error(translation.current("containers.failedRequest"));
-        if (resource.status !== "running") throw new Error(translation.current("containers.failedRequest"));
-
+        if (!resource?.node) throw new Error(formatMessage(translation.current("containerDetail.notFound"), { id: vmid }));
         if (cancelled) return;
-        setContainerName(resource.name ?? null);
+        setTarget({ name: resource.name ?? null, node: resource.node });
+        if (resource.status !== "running") throw new Error(translation.current("containerDetail.console.notRunning"));
 
         const consoleRes = await apiFetch("/api/console", {
           method: "POST",
@@ -93,12 +95,10 @@ export default function ContainerConsolePage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ node: resource.node, vmid, vmtype: "lxc", mode }),
         });
-        if (!consoleRes.ok) throw new Error(translation.current("console.failedToConnect"));
+        if (!consoleRes.ok) throw new Error(translation.current("containerDetail.console.failed"));
         const consoleData = await consoleRes.json();
         if (cancelled) return;
         if (consoleData.error) throw new Error(consoleData.error);
-
-        if (cancelled) return;
 
         const wsParams = new URLSearchParams({
           node: resource.node,
@@ -118,7 +118,7 @@ export default function ContainerConsolePage() {
         });
       } catch (err) {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : translation.current("console.failedToConnect"));
+        setError(err instanceof Error ? err.message : translation.current("containerDetail.console.failed"));
         setStatus("error");
       }
     };
@@ -127,27 +127,36 @@ export default function ContainerConsolePage() {
     return () => {
       cancelled = true; controller.abort();
     };
-  }, [vmid, mode, attempt]);
+  }, [validId, vmid, mode, attempt]);
 
-  const title = containerName ? `${containerName} (${vmid})` : `CT ${vmid}`;
+  const name = target?.name || params.ctid;
+  usePageBreadcrumbs(target ? [
+    { text: "Proxmox VE", href: "/" },
+    { text: t("nav.containers"), href: "/containers" },
+    { text: name, href: `/containers/${vmid}` },
+    { text: t("shell.console"), href: `/containers/${vmid}/console` },
+  ] : null);
+  usePageHelp("containerDetail.console");
 
   const statusType = status === "connected" ? "success" as const
     : status === "connecting" ? "in-progress" as const
     : status === "error" ? "error" as const
     : "stopped" as const;
 
-  const statusLabel = status === "connected" ? t("console.connected")
-    : status === "connecting" ? t("console.connecting")
-    : status === "error" ? t("common.error")
-    : t("console.disconnected");
+  const statusLabel = status === "connected" ? t("containerDetail.console.connected")
+    : status === "connecting" ? t("containerDetail.console.connecting")
+    : status === "error" ? t("containerDetail.console.error")
+    : t("containerDetail.console.disconnected");
 
   return (
-    <SpaceBetween size="m">
-      {(error || !Number.isSafeInteger(vmid) || vmid < 100 || vmid > 999999999) && <Alert type="error" header={t("console.consoleError")}>{error || t("vms.vmIdInvalid")}</Alert>}
+    <SpaceBetween size="l">
       <Header
         variant="h1"
+        description={target ? formatMessage(t("containerDetail.console.description"), { id: vmid, node: target.node }) : undefined}
+        info={<InfoLink helpId="containerDetail.console" />}
         actions={
-          <SpaceBetween size="xs" direction="horizontal">
+          <SpaceBetween size="xs" direction="horizontal" alignItems="center">
+            <StatusIndicator type={statusType}>{statusLabel}</StatusIndicator>
             <SegmentedControl
               selectedId={mode}
               onChange={({ detail }) => setMode(detail.selectedId as ConsoleMode)}
@@ -155,28 +164,36 @@ export default function ContainerConsolePage() {
                 { id: "novnc", text: "noVNC" },
                 { id: "xterm", text: "xterm.js" },
               ]}
-              label={t("console.viewer")}
+              label={t("containerDetail.console.viewer")}
             />
-            <StatusIndicator type={statusType}>{statusLabel}</StatusIndicator>
-            <Button disabled={status === "connecting"} onClick={() => setAttempt((n) => n + 1)}>{t("console.reconnect")}</Button>
-            <Button onClick={() => router.push(`/containers/${vmid}`)}>{t("console.backToContainer")}</Button>
+            <Button disabled={!validId || status === "connecting"} onClick={() => setAttempt((n) => n + 1)}>{t("containerDetail.console.reconnect")}</Button>
+            <Button onClick={() => router.push(`/containers/${params.ctid}`)}>{t("containerDetail.console.viewDetails")}</Button>
           </SpaceBetween>
         }
       >
-        {title} — {t("console.console")}
+        {formatMessage(t("containerDetail.console.title"), { name })}
       </Header>
-      <Container>
-        {status === "connecting" && !session && (
-          <Box textAlign="center" padding="l"><Spinner size="large" /></Box>
-        )}
-        {session?.mode === mode && (
-          <ConsoleViewer
-            session={session}
-            onConnect={handleConnect}
-            onDisconnect={handleDisconnect}
-          />
-        )}
-      </Container>
+      {(error || !validId) && (
+        <Alert type="error" header={t("containerDetail.console.consoleError")}>
+          {error || t("containerDetail.invalidIdDescription")}
+        </Alert>
+      )}
+      {(session || status === "connecting") && (
+        <Container>
+          {status === "connecting" && !session && (
+            <Box textAlign="center" padding="l">
+              <StatusIndicator type="loading">{t("containerDetail.console.connecting")}</StatusIndicator>
+            </Box>
+          )}
+          {session?.mode === mode && (
+            <ConsoleViewer
+              session={session}
+              onConnect={handleConnect}
+              onDisconnect={handleDisconnect}
+            />
+          )}
+        </Container>
+      )}
     </SpaceBetween>
   );
 }
